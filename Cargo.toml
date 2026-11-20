@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[workspace]
+members = ["calamus"]
+
 [dependencies]
 anyhow = "1.0.104"
 ash = "0.38"
