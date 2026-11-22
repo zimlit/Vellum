@@ -245,6 +245,126 @@ fn closures() {
     ]);
 }
 
+/// Open-coded primitives: the fast path, and the primitive when it
+/// doesn't apply. Variables keep the compiler from seeing constants.
+#[test]
+fn open_coded() {
+    check(&[
+        (
+            "(let ((a 3) (b 4)) (list (+ a b) (- a b) (- a) (1+ a) (1- a)))",
+            "(7 -1 -3 4 2)",
+        ),
+        (
+            "(let ((a 3) (b 4)) (list (< a b) (> a b) (<= a a) (>= a b) (= a a)))",
+            "(t nil t nil t)",
+        ),
+        ("(let ((a -3) (b 4)) (list (< a b) (> a b)))", "(t nil)"),
+        (
+            "(let ((a 'x)) (list (eq a 'x) (eq a 'y) (null a) (not nil)))",
+            "(t nil nil t)",
+        ),
+        (
+            "(let ((l '(1 2))) (list (car l) (cdr l) (car nil) (cdr nil)))",
+            "(1 (2) nil nil)",
+        ),
+        ("(let ((a 1)) (cons a (cons 2 nil)))", "(1 2)"),
+        // Floats take the slow path.
+        (
+            "(let ((a 1.5) (b 1)) (list (+ a b) (- b a) (- a) (1+ a) (< b a) (= b 1.0)))",
+            "(2.5 -0.5 -1.5 2.5 t t)",
+        ),
+        // The edges of the fixnum range.
+        (
+            "(let ((a 4611686018427387902)) (1+ a))",
+            "4611686018427387903",
+        ),
+        (
+            "(let ((a -4611686018427387903)) (list (1- a) (- a)))",
+            "(-4611686018427387904 4611686018427387903)",
+        ),
+        (
+            "(let ((a 4611686018427387903) (b -4611686018427387904)) (list (+ a b) (- b -1)))",
+            "(-1 -4611686018427387903)",
+        ),
+        // Other numbers of arguments are ordinary calls.
+        ("(list (+ 1 2 3) (- 10 1 2) (< 1 2 3) (+))", "(6 7 t 0)"),
+        // Redefining one doesn't change compiled calls (as in Emacs), only
+        // calls through the symbol.
+        (
+            "(fset 'car #'cdr) (list (car '(1 2)) (funcall 'car '(1 2)))",
+            "(1 (2))",
+        ),
+    ]);
+}
+
+#[test]
+fn open_coded_errors() {
+    let cases = [
+        (
+            "(let ((a 'x))\n  (car a))",
+            "(wrong-type-argument listp x)",
+            "2:3",
+        ),
+        (
+            "(let ((a t)) (cdr a))",
+            "(wrong-type-argument listp t)",
+            "1:14",
+        ),
+        (
+            "(let ((a 'x)) (+ 1 a))",
+            "(wrong-type-argument number-or-marker-p x)",
+            "1:15",
+        ),
+        (
+            "(let ((a 4611686018427387903)) (1+ a))",
+            "(overflow-error)",
+            "1:32",
+        ),
+        (
+            "(let ((a -4611686018427387904)) (- a))",
+            "(overflow-error)",
+            "1:33",
+        ),
+        (
+            "(let ((a 4611686018427387903)) (+ a a))",
+            "(overflow-error)",
+            "1:32",
+        ),
+        (
+            "(let ((a -4611686018427387904)) (- a 1))",
+            "(overflow-error)",
+            "1:33",
+        ),
+        (
+            "(let ((a 'x)) (< a 1))",
+            "(wrong-type-argument number-or-marker-p x)",
+            "1:15",
+        ),
+    ];
+    each_runtime(|rt| {
+        for (src, condition, pos) in cases {
+            let e = rt.eval_str(src, None).unwrap_err();
+            assert_eq!(e.condition, condition, "{src}");
+            assert_eq!(e.location.unwrap().pos.to_string(), pos, "{src}");
+        }
+    });
+}
+
+#[test]
+fn inline_cons_collects() {
+    // 16 bytes a cons, 256K of them: past the 1 MiB threshold several
+    // times, so inline allocation must still trigger collections.
+    let rt = Runtime::new();
+    let src = "(let ((i 0) (keep nil))
+                 (while (< i 262144)
+                   (cons i nil)
+                   (if (= i 1000) (setq keep (cons 'a (cons 'b nil))))
+                   (setq i (1+ i)))
+                 keep)";
+    assert_eq!(eval(&rt, src).unwrap(), "(a b)");
+    assert!(rt.heap().stats().collections >= 2);
+}
+
 #[test]
 fn functions_print() {
     let rt = Runtime::new();

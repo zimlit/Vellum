@@ -17,6 +17,22 @@ pub(crate) fn define(cx: &Ctx) {
     cx.defun("+", 0, None, |cx, a| arith(cx, a, Num::Int(0), Op::Add));
     cx.defun("*", 0, None, |cx, a| arith(cx, a, Num::Int(1), Op::Mul));
     cx.defun("-", 0, None, minus);
+    cx.defun("1+", 1, Some(1), |cx, a| {
+        arith(
+            cx,
+            &[Value::fixnum(1).unwrap()],
+            Num::of(cx, a[0])?,
+            Op::Add,
+        )
+    });
+    cx.defun("1-", 1, Some(1), |cx, a| {
+        arith(
+            cx,
+            &[Value::fixnum(1).unwrap()],
+            Num::of(cx, a[0])?,
+            Op::Sub,
+        )
+    });
     cx.defun("=", 1, None, |cx, a| compare(cx, a, Ordering::is_eq));
     cx.defun("<", 1, None, |cx, a| compare(cx, a, Ordering::is_lt));
     cx.defun(">", 1, None, |cx, a| compare(cx, a, Ordering::is_gt));

@@ -34,7 +34,7 @@ use std::ops::Deref;
 use std::path::Path;
 use std::rc::Rc;
 
-use crate::compile::{self, Special};
+use crate::compile::{self, INLINE, Inline, Special};
 use crate::heap::{Heap, Root};
 use crate::object::{Function, MANY};
 use crate::print::{prin1, princ};
@@ -175,6 +175,9 @@ pub struct Ctx {
     pub(crate) heap: Heap,
     pub(crate) syms: Syms,
     pub(crate) special_forms: HashMap<Value, Special>,
+    /// The open-coded primitives by symbol, each with the permanent root
+    /// slot holding the primitive (kept even if the symbol is redefined).
+    pub(crate) inline: HashMap<Value, (Inline, usize)>,
     /// Permanent root slots for the exit under way: the error symbol and
     /// its data.
     exit_symbol: usize,
@@ -410,16 +413,27 @@ impl Runtime {
         let special_forms = compile::special_forms(&heap);
         let exit_symbol = heap.permanent_root(Value::NIL);
         let exit_data = heap.permanent_root(Value::NIL);
-        let cx = Box::new(Ctx {
+        let mut cx = Box::new(Ctx {
             heap,
             syms,
             special_forms,
+            inline: HashMap::new(),
             exit_symbol,
             exit_data,
             exit_location: RefCell::new(None),
         });
         define_errors(&cx);
         crate::primitives::define(&cx);
+        let heap = &cx.heap;
+        let inline = INLINE
+            .iter()
+            .map(|&(name, op)| {
+                let symbol = heap.intern(name);
+                let primitive = heap.as_symbol(symbol).unwrap().function();
+                (symbol, (op, heap.permanent_root(primitive)))
+            })
+            .collect();
+        cx.inline = inline;
         Runtime { cx }
     }
 

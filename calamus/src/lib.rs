@@ -5,7 +5,7 @@
 //! `nil` is both the empty list and false. Vellum uses it for its config,
 //! but the crate knows nothing about vellum.
 //!
-//! So far (step 8, parts A, B1 and B2):
+//! So far (step 8, parts A and B1–B3):
 //! - [`Value`]: the tagged word every Lisp value is (`value.rs`).
 //! - [`Heap`]: allocation and a precise, non-moving mark-sweep garbage
 //!   collector (`heap.rs`); object layouts in `object.rs`; interned

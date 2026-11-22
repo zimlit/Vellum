@@ -20,6 +20,9 @@
 //! interned symbols, [`Root`] handles, the Lisp stack (`stack.rs`), and
 //! the values an allocation is building its object from.
 //!
+//! Compiled code allocates conses itself, doing what [`Heap::cons`] does
+//! when no collection is due and the free list isn't empty (`jit.rs`).
+//!
 //! Code objects own machine code outside the heap. The heap keeps a list
 //! of them, and after marking frees the machine code of those that died.
 //!
@@ -49,7 +52,7 @@ const HEADER: usize = size_of::<Block>().next_multiple_of(GRANULE);
 const CLASSES: [usize; 18] = [
     16, 48, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
 ];
-const CONS: usize = 0;
+pub(crate) const CONS: usize = 0;
 const SYMBOL: usize = 1;
 const FIRST_OBJECT: usize = 2;
 /// The class of a block holding one large object.
@@ -102,10 +105,13 @@ pub struct Stats {
 
 pub struct Heap {
     blocks: RefCell<Vec<NonNull<Block>>>,
-    /// Free list heads by class (0: empty).
-    free: [Cell<usize>; CLASSES.len()],
+    /// Free list heads by class (0: empty). Compiled code pops conses.
+    pub(crate) free: [Cell<usize>; CLASSES.len()],
     /// Bytes allocated since the last collection.
-    allocated: Cell<usize>,
+    pub(crate) allocated: Cell<usize>,
+    /// An allocation collects first once `allocated` reaches this: the
+    /// threshold, or 0 in stress mode. One comparison, for compiled code.
+    pub(crate) limit: Cell<usize>,
     threshold: Cell<usize>,
     stress: Cell<bool>,
     stats: Cell<Stats>,
@@ -131,8 +137,9 @@ impl Heap {
             blocks: RefCell::default(),
             free: std::array::from_fn(|_| Cell::new(0)),
             allocated: Cell::new(0),
+            limit: Cell::new(0),
             threshold: Cell::new(MIN_THRESHOLD),
-            stress: Cell::new(std::env::var_os("CALAMUS_GC_STRESS").is_some_and(|v| v != "0")),
+            stress: Cell::new(false),
             stats: Cell::default(),
             roots: RefCell::default(),
             stack: Stack::new(),
@@ -141,6 +148,7 @@ impl Heap {
             nil_symbol: Cell::new(Value::NIL),
             t_symbol: Cell::new(Value::NIL),
         };
+        heap.set_gc_stress(std::env::var_os("CALAMUS_GC_STRESS").is_some_and(|v| v != "0"));
         crate::symbol::init(&heap);
         heap
     }
@@ -149,6 +157,16 @@ impl Heap {
     /// values).
     pub fn set_gc_stress(&self, on: bool) {
         self.stress.set(on);
+        self.update_limit();
+    }
+
+    fn update_limit(&self) {
+        let limit = if self.stress.get() {
+            0
+        } else {
+            self.threshold.get()
+        };
+        self.limit.set(limit);
     }
 
     pub fn stats(&self) -> Stats {
@@ -415,7 +433,7 @@ impl Heap {
     }
 
     fn maybe_collect(&self, protect: &[&[Value]]) {
-        if self.stress.get() || self.allocated.get() >= self.threshold.get() {
+        if self.allocated.get() >= self.limit.get() {
             self.collect_with(protect);
         }
     }
@@ -497,6 +515,7 @@ impl Heap {
         self.stats.set(stats);
         self.allocated.set(0);
         self.threshold.set(live.max(MIN_THRESHOLD) * 2);
+        self.update_limit();
     }
 
     /// Free every unmarked cell and clear the marks. Returns the live

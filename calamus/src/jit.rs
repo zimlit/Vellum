@@ -49,6 +49,16 @@
 //! embeds the lambda's template (a function object with nothing captured)
 //! as a constant; making a closure copies it and appends the captured
 //! values. A lambda that captures nothing is just its template.
+//!
+//! # Open-coded primitives
+//!
+//! Calls of a few primitives ([`Inline`]) compile to a fast path in line:
+//! fixnum arithmetic and comparison on the tagged words, `car`/`cdr` of a
+//! cons, `eq`, `null`, and `cons` popping the heap's free list. When it
+//! doesn't apply (a float, overflow, a wrong type, time to collect), an
+//! out-of-line path calls the primitive with the arguments the fast path
+//! left in a call frame, so every error and every other case is the
+//! primitive's.
 
 use std::collections::HashSet;
 use std::mem::offset_of;
@@ -57,11 +67,11 @@ use std::rc::Rc;
 use dynasmrt::x64::{Assembler, Rq};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
 
-use crate::compile::{Callee, Expr, Lambda, LocId, Var, VarId};
-use crate::heap::Root;
+use crate::compile::{Callee, Expr, Inline, Lambda, LocId, Var, VarId};
+use crate::heap::{self, Root};
 use crate::object::{
-    CONS_CAR, CONSTANT, FUNCTION_CAPTURED, FUNCTION_ENTRY, Function, MANY, ObjType, SYMBOL_FLAGS,
-    SYMBOL_FUNCTION, SYMBOL_VALUE,
+    CONS_CAR, CONS_CDR, CONSTANT, Cons, FUNCTION_CAPTURED, FUNCTION_ENTRY, Function, MANY, ObjType,
+    SYMBOL_FLAGS, SYMBOL_FUNCTION, SYMBOL_VALUE,
 };
 use crate::reader::Pos;
 use crate::runtime::{self, Ctx, Location};
@@ -91,6 +101,10 @@ macro_rules! asm {
 /// Offsets into the [`Ctx`] for compiled code.
 const SP: i32 = offset_of!(Ctx, heap.stack.sp) as i32;
 const STACK_END: i32 = offset_of!(Ctx, heap.stack.end) as i32;
+const FREE_CONSES: i32 = (offset_of!(Ctx, heap.free) + 8 * heap::CONS) as i32;
+const ALLOCATED: i32 = offset_of!(Ctx, heap.allocated) as i32;
+const LIMIT: i32 = offset_of!(Ctx, heap.limit) as i32;
+const CONS_SIZE: i32 = size_of::<Cons>() as i32;
 
 /// Offsets of fields from a tagged pointer: the tag is part of the
 /// displacement, so loading a field needs no untagging.
@@ -102,7 +116,11 @@ const OBJECT: i32 = Tag::OBJECT_BITS;
 const HEADER_TYPE: i32 = -OBJECT;
 const ENTRY: i32 = FUNCTION_ENTRY as i32 - OBJECT;
 const CAPTURED: i32 = FUNCTION_CAPTURED as i32 - OBJECT;
-const CAR: i32 = CONS_CAR as i32 - Tag::CONS_BITS;
+const CONS: i32 = Tag::CONS_BITS;
+const CAR: i32 = CONS_CAR as i32 - CONS;
+const CDR: i32 = CONS_CDR as i32 - CONS;
+/// The free list link in a free cell (`heap.rs`).
+const FREE_LINK: i32 = 8;
 
 const FUNCTION_TYPE: i8 = ObjType::Function as i8;
 const CONSTANT_FLAG: i8 = CONSTANT as i8;
@@ -159,6 +177,17 @@ pub(crate) fn assemble<'c>(cx: &'c Ctx, vars: &[Var], lambda: &Lambda) -> Root<'
 enum Cold {
     /// A call returned `EXIT`.
     Exit(DynamicLabel, LocId),
+    /// An open-coded primitive's fast path didn't apply: call the
+    /// primitive, its arguments already in the frame, and go back.
+    Primitive {
+        label: DynamicLabel,
+        back: DynamicLabel,
+        function: Value,
+        /// The callee's slot; the arguments follow.
+        callee: i32,
+        nargs: usize,
+        loc: LocId,
+    },
     VoidVariable(DynamicLabel, Value, LocId),
     SettingConstant(DynamicLabel, Value, LocId),
     /// Called with too few or too many arguments (before the frame
@@ -239,7 +268,8 @@ impl Emitter<'_> {
             ; pop rbp
             ; ret
         );
-        for cold in std::mem::take(&mut self.cold) {
+        // A cold path can add another (a call's exit check).
+        while let Some(cold) = self.cold.pop() {
             self.cold(cold);
         }
 
@@ -388,8 +418,199 @@ impl Emitter<'_> {
                 args,
                 loc,
             } => self.call(function, args, *loc),
+            Expr::Inline {
+                op,
+                function,
+                args,
+                loc,
+            } => self.inline(*op, *function, args, *loc),
             Expr::Closure(lambda) => self.closure(lambda),
         }
+    }
+
+    /// An open-coded primitive. The arguments go in a call frame, as for
+    /// a call, so the slow path can call the primitive with them. Each
+    /// fast path starts with the last argument in `rax` and, with two,
+    /// the first at `[r13 + first]`; it leaves the result in `rax` or
+    /// jumps to `slow`.
+    fn inline(&mut self, op: Inline, function: Value, args: &[Expr], loc: LocId) {
+        let callee = self.push_slots(1 + args.len());
+        let first = callee + 8;
+        for (i, arg) in args.iter().enumerate() {
+            self.expr(arg);
+            let slot = first + 8 * i as i32;
+            asm!(self.ops; mov [r13 + slot], rax);
+        }
+        let (slow, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        match op {
+            Inline::Eq => self.eq(first),
+            Inline::Null => self.null(),
+            Inline::Car => self.list_field(CAR, slow, done),
+            Inline::Cdr => self.list_field(CDR, slow, done),
+            Inline::Cons => self.inline_cons(first, slow),
+            Inline::Add1 => self.add_immediate(2, slow),
+            Inline::Sub1 => self.add_immediate(-2, slow),
+            Inline::Sub if args.len() == 1 => self.negate(slow),
+            Inline::Add => self.add(first, slow),
+            Inline::Sub => self.subtract(first, slow),
+            Inline::Lt => self.compare(first, slow, |ops| asm!(ops; setl al)),
+            Inline::Gt => self.compare(first, slow, |ops| asm!(ops; setg al)),
+            Inline::Le => self.compare(first, slow, |ops| asm!(ops; setle al)),
+            Inline::Ge => self.compare(first, slow, |ops| asm!(ops; setge al)),
+            Inline::NumEq => self.compare(first, slow, |ops| asm!(ops; sete al)),
+        }
+        asm!(self.ops; =>done);
+        // `eq` and `null` always take the fast path.
+        if !matches!(op, Inline::Eq | Inline::Null) {
+            self.cold.push(Cold::Primitive {
+                label: slow,
+                back: done,
+                function,
+                callee,
+                nargs: args.len(),
+                loc,
+            });
+        }
+        self.pop_slots(1 + args.len());
+    }
+
+    #[inline]
+    fn eq(&mut self, first: i32) {
+        asm!(self.ops
+            ; cmp [r13 + first], rax
+            ; sete al
+        );
+        self.boolean();
+    }
+
+    #[inline]
+    fn null(&mut self) {
+        asm!(self.ops
+            ; test rax, rax
+            ; sete al
+        );
+        self.boolean();
+    }
+
+    /// The car or cdr (`field`) of a cons; `nil`'s are `nil`.
+    #[inline]
+    fn list_field(&mut self, field: i32, slow: DynamicLabel, done: DynamicLabel) {
+        asm!(self.ops
+            ; test rax, rax
+            ; jz =>done
+            ; mov ecx, eax
+            ; and ecx, 7
+            ; cmp ecx, CONS
+            ; jne =>slow
+            ; mov rax, [rax + field]
+        );
+    }
+
+    // Fixnums are `2n + 1`, so these work on them tagged: the tagged
+    // words compare as the numbers do, adding `2k` adds `k`, and the
+    // processor's overflow flag is exactly fixnum overflow.
+
+    /// `1+` (`delta` 2) or `1-` (-2).
+    #[inline]
+    fn add_immediate(&mut self, delta: i32, slow: DynamicLabel) {
+        asm!(self.ops
+            ; test al, 1
+            ; jz =>slow
+            ; add rax, delta
+            ; jo =>slow
+        );
+    }
+
+    /// `2 - (2n + 1)` is `-n` tagged.
+    #[inline]
+    fn negate(&mut self, slow: DynamicLabel) {
+        asm!(self.ops
+            ; test al, 1
+            ; jz =>slow
+            ; mov ecx, 2
+            ; sub rcx, rax
+            ; jo =>slow
+            ; mov rax, rcx
+        );
+    }
+
+    /// `(2a + 1) - 1 + (2b + 1)` is `a + b` tagged.
+    #[inline]
+    fn add(&mut self, first: i32, slow: DynamicLabel) {
+        self.both_fixnums(first, slow);
+        asm!(self.ops
+            ; sub rcx, 1
+            ; add rcx, rax
+            ; jo =>slow
+            ; mov rax, rcx
+        );
+    }
+
+    /// `(2a + 1) - (2b + 1) + 1` is `a - b` tagged.
+    #[inline]
+    fn subtract(&mut self, first: i32, slow: DynamicLabel) {
+        self.both_fixnums(first, slow);
+        asm!(self.ops
+            ; sub rcx, rax
+            ; jo =>slow
+            ; lea rax, [rcx + 1]
+        );
+    }
+
+    /// Compare the arguments; `set` sets `al` from the flags.
+    #[inline]
+    fn compare(&mut self, first: i32, slow: DynamicLabel, set: fn(&mut Assembler)) {
+        self.both_fixnums(first, slow);
+        asm!(self.ops; cmp rcx, rax);
+        set(&mut self.ops);
+        self.boolean();
+    }
+
+    /// Load the first argument into `rcx`; unless it and `rax` are both
+    /// fixnums (their AND is odd), go to `slow`.
+    #[inline]
+    fn both_fixnums(&mut self, first: i32, slow: DynamicLabel) {
+        asm!(self.ops
+            ; mov rcx, [r13 + first]
+            ; mov edx, ecx
+            ; and edx, eax
+            ; test dl, 1
+            ; jz =>slow
+        );
+    }
+
+    /// `rax` = `t` if `al` is 1, `nil` if 0.
+    #[inline]
+    fn boolean(&mut self) {
+        const _: () = assert!(Value::NIL.bits() == 0 && Value::T.bits() == 8);
+        asm!(self.ops
+            ; movzx eax, al
+            ; shl eax, 3
+        );
+    }
+
+    /// A cons of the value at `car` and `rax`, popped off the heap's free
+    /// list as `Heap::alloc` would, unless the list is empty or it's time
+    /// to collect: then `slow`.
+    #[inline]
+    fn inline_cons(&mut self, car: i32, slow: DynamicLabel) {
+        let (car_field, cdr_field) = (CONS_CAR as i32, CONS_CDR as i32);
+        asm!(self.ops
+            ; mov rcx, [r12 + FREE_CONSES]
+            ; test rcx, rcx
+            ; jz =>slow
+            ; mov rdx, [r12 + ALLOCATED]
+            ; cmp rdx, [r12 + LIMIT]
+            ; jae =>slow
+            ; add rdx, CONS_SIZE
+            ; mov [r12 + ALLOCATED], rdx
+            ; mov rdx, [rcx + FREE_LINK]
+            ; mov [r12 + FREE_CONSES], rdx
+            ; mov [rcx + cdr_field], rax
+            ; mov rdx, [r13 + car]
+            ; mov [rcx + car_field], rdx
+            ; lea rax, [rcx + CONS]
+        );
     }
 
     /// Put what variable `id`'s place holds (its value, or its box) in
@@ -584,6 +805,28 @@ impl Emitter<'_> {
                 asm!(self.ops; =>label);
                 self.call_helper(rt_setting_constant as *const (), Some(symbol));
                 loc
+            }
+            Cold::Primitive {
+                label,
+                back,
+                function,
+                callee,
+                nargs,
+                loc,
+            } => {
+                asm!(self.ops; =>label);
+                self.load(Rq::RCX, function);
+                let first_arg = callee + 8;
+                asm!(self.ops
+                    ; mov [r13 + callee], rcx
+                    ; mov rdi, r12
+                    ; lea rsi, [r13 + first_arg]
+                    ; mov edx, nargs as i32
+                    ; call QWORD [rcx + ENTRY]
+                );
+                self.check_exit(loc);
+                asm!(self.ops; jmp =>back);
+                return;
             }
             // Before the frame exists: no location to record (the caller
             // records where the call was).

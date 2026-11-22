@@ -207,6 +207,7 @@ pub(crate) const FUNCTION_ENTRY: usize = offset_of!(Function, entry);
 /// Where a function's captured values start.
 pub(crate) const FUNCTION_CAPTURED: usize = size_of::<Function>();
 pub(crate) const CONS_CAR: usize = offset_of!(Cons, car);
+pub(crate) const CONS_CDR: usize = offset_of!(Cons, cdr);
 
 impl Function {
     pub(crate) fn new(

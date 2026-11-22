@@ -74,6 +74,62 @@ pub(crate) fn special_forms(heap: &Heap) -> HashMap<Value, Special> {
     .collect()
 }
 
+/// A primitive compiled inline (open-coded), as Emacs's byte compiler
+/// does: a fast path in the caller's code for the common case (fixnums,
+/// conses), a call of the primitive for the rest. As in Emacs, compiled
+/// code keeps the original primitive if the symbol is given another
+/// function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inline {
+    Car,
+    Cdr,
+    Cons,
+    Eq,
+    /// `null` and `not`.
+    Null,
+    Add,
+    /// Subtraction, or with one argument negation.
+    Sub,
+    Add1,
+    Sub1,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    NumEq,
+}
+
+/// The open-coded primitives, by name.
+pub(crate) const INLINE: &[(&str, Inline)] = &[
+    ("car", Inline::Car),
+    ("cdr", Inline::Cdr),
+    ("cons", Inline::Cons),
+    ("eq", Inline::Eq),
+    ("null", Inline::Null),
+    ("not", Inline::Null),
+    ("+", Inline::Add),
+    ("-", Inline::Sub),
+    ("1+", Inline::Add1),
+    ("1-", Inline::Sub1),
+    ("<", Inline::Lt),
+    (">", Inline::Gt),
+    ("<=", Inline::Le),
+    (">=", Inline::Ge),
+    ("=", Inline::NumEq),
+];
+
+impl Inline {
+    /// Whether a call with `n` arguments is open-coded; other calls are
+    /// ordinary ones (which also report a wrong number of arguments).
+    fn takes(self, n: usize) -> bool {
+        match self {
+            Inline::Car | Inline::Cdr | Inline::Null | Inline::Add1 | Inline::Sub1 => n == 1,
+            Inline::Sub => n == 1 || n == 2,
+            _ => n == 2,
+        }
+    }
+}
+
 /// A lexical variable, by its index in the table of [`Var`]s.
 pub(crate) type VarId = usize;
 
@@ -126,6 +182,13 @@ pub(crate) enum Expr {
     Let(Vec<(VarId, Expr)>, Vec<Expr>),
     Call {
         function: Callee,
+        args: Vec<Expr>,
+        loc: LocId,
+    },
+    /// An open-coded primitive, with `function` the primitive.
+    Inline {
+        op: Inline,
+        function: Value,
         args: Vec<Expr>,
         loc: LocId,
     },
@@ -287,6 +350,17 @@ impl Compiler<'_> {
             // not one through the `funcall` primitive.
             let function = self.expr(args[0])?;
             return self.call(Callee::Computed(Box::new(function)), &args[1..]);
+        }
+        if let Some(&(op, slot)) = self.cx.inline.get(&head)
+            && op.takes(args.len())
+        {
+            let loc = self.loc();
+            return Ok(Expr::Inline {
+                op,
+                function: heap.slot(slot),
+                args: self.exprs(&args)?,
+                loc,
+            });
         }
         if heap.as_symbol(head).is_some() {
             return self.call(Callee::Named(head), &args);
