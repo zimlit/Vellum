@@ -26,6 +26,7 @@
 //! entry:  push rbp, rbx, r12, r13, r14     ; keeps rsp 16-byte aligned
 //!         r12 = cx, r14 = args[-1], rbx = args
 //!         r13 = Lisp stack pointer
+//!         check the machine stack and the interrupt flag
 //!         check the number of arguments (rdx)
 //!         take the frame (stack overflow is an error); zero it
 //!         copy the arguments into the parameters' slots; &rest list
@@ -36,7 +37,18 @@
 //!
 //! After every call the result is compared with [`Value::EXIT`]; if it's
 //! an exit, a cold path records the call's source location (if no inner
-//! frame did) and jumps to `ret` with `rax` still `EXIT`.
+//! frame did) and jumps, with `rax` still `EXIT`, to the innermost
+//! handler around the call in this function, or to `ret`.
+//!
+//! # Handlers
+//!
+//! `condition-case`, `unwind-protect` and `catch` are labels their body's
+//! exits jump to. Since slots are addressed from `r13` and the body pushes
+//! nothing on the machine stack, there's nothing to unwind: the handler
+//! asks the runtime whether the exit is its business (a matching
+//! condition, its tag), and either handles it or jumps on to the next
+//! handler out. `unwind-protect` keeps the exit in its frame while its
+//! cleanup runs, then makes it the exit under way again.
 //!
 //! # Variables
 //!
@@ -67,7 +79,7 @@ use std::rc::Rc;
 use dynasmrt::x64::{Assembler, Rq};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
 
-use crate::compile::{Callee, Expr, Inline, Lambda, LocId, Var, VarId};
+use crate::compile::{Callee, Expr, Handler, Inline, Lambda, LocId, Var, VarId};
 use crate::heap::{self, Root};
 use crate::object::{
     CONS_CAR, CONS_CDR, CONSTANT, Cons, FUNCTION_CAPTURED, FUNCTION_ENTRY, Function, MANY, ObjType,
@@ -105,6 +117,8 @@ const FREE_CONSES: i32 = (offset_of!(Ctx, heap.free) + 8 * heap::CONS) as i32;
 const ALLOCATED: i32 = offset_of!(Ctx, heap.allocated) as i32;
 const LIMIT: i32 = offset_of!(Ctx, heap.limit) as i32;
 const CONS_SIZE: i32 = size_of::<Cons>() as i32;
+const NATIVE_LIMIT: i32 = offset_of!(Ctx, native_limit) as i32;
+const INTERRUPT: i32 = offset_of!(Ctx, interrupt_flag) as i32;
 
 /// Offsets of fields from a tagged pointer: the tag is part of the
 /// displacement, so loading a field needs no untagging.
@@ -147,6 +161,7 @@ pub(crate) fn assemble<'c>(cx: &'c Ctx, vars: &[Var], lambda: &Lambda) -> Root<'
         max_depth: 0,
         cold: Vec::new(),
         ret,
+        handler: ret,
     };
     let entry = e.function(lambda);
     // The templates stay rooted until the code object holds them.
@@ -173,10 +188,16 @@ pub(crate) fn assemble<'c>(cx: &'c Ctx, vars: &[Var], lambda: &Lambda) -> Root<'
     heap.root(heap.function(function, &[]))
 }
 
-/// A path that ends in an error, compiled after the function's body.
+/// A path out of the way, compiled after the function's body. Those that
+/// end in an exit jump to `target`: the handler around where they came
+/// from, or `ret`.
 enum Cold {
     /// A call returned `EXIT`.
-    Exit(DynamicLabel, LocId),
+    Exit {
+        label: DynamicLabel,
+        loc: LocId,
+        target: DynamicLabel,
+    },
     /// An open-coded primitive's fast path didn't apply: call the
     /// primitive, its arguments already in the frame, and go back.
     Primitive {
@@ -187,13 +208,31 @@ enum Cold {
         callee: i32,
         nargs: usize,
         loc: LocId,
+        target: DynamicLabel,
     },
-    VoidVariable(DynamicLabel, Value, LocId),
-    SettingConstant(DynamicLabel, Value, LocId),
+    VoidVariable {
+        label: DynamicLabel,
+        symbol: Value,
+        loc: LocId,
+        target: DynamicLabel,
+    },
+    SettingConstant {
+        label: DynamicLabel,
+        symbol: Value,
+        loc: LocId,
+        target: DynamicLabel,
+    },
+    /// The interrupt flag is set: at function entry (no location), or
+    /// at the end of a loop iteration.
+    Interrupt {
+        label: DynamicLabel,
+        loc: Option<LocId>,
+        target: DynamicLabel,
+    },
     /// Called with too few or too many arguments (before the frame
     /// exists, with the number still in `rdx`).
     WrongArgs(DynamicLabel),
-    /// No room on the Lisp stack for the frame.
+    /// No room on the Lisp stack for the frame, or on the machine stack.
     StackOverflow(DynamicLabel),
 }
 
@@ -219,6 +258,9 @@ struct Emitter<'a> {
     max_depth: usize,
     cold: Vec<Cold>,
     ret: DynamicLabel,
+    /// Where an exit in the code being compiled goes: the innermost
+    /// handler, or `ret`.
+    handler: DynamicLabel,
 }
 
 impl Emitter<'_> {
@@ -237,7 +279,10 @@ impl Emitter<'_> {
             ; mov r14, [rsi - 8]
             ; mov rbx, rsi
             ; mov r13, [r12 + SP]
+            ; cmp rsp, [r12 + NATIVE_LIMIT]
+            ; jb =>overflow
         );
+        self.check_interrupt(None);
         self.check_arity(lambda);
         // The frame size isn't known until the body is compiled, so this
         // is patched afterwards (`mov r32, imm32` has one encoding, so the
@@ -278,6 +323,21 @@ impl Emitter<'_> {
         patch.goto(frame_size);
         asm!(patch; mov ecx, DWORD slots);
         entry
+    }
+
+    /// If the interrupt flag is set, signal `quit`.
+    fn check_interrupt(&mut self, loc: Option<LocId>) {
+        let label = self.ops.new_dynamic_label();
+        asm!(self.ops
+            ; mov rax, [r12 + INTERRUPT]
+            ; cmp BYTE [rax], 0
+            ; jne =>label
+        );
+        self.cold.push(Cold::Interrupt {
+            label,
+            loc,
+            target: self.handler,
+        });
     }
 
     /// Compare the number of arguments, in `rdx`, with what `lambda`
@@ -354,7 +414,12 @@ impl Emitter<'_> {
                     ; cmp rax, UNBOUND
                     ; je =>void
                 );
-                self.cold.push(Cold::VoidVariable(void, *symbol, *loc));
+                self.cold.push(Cold::VoidVariable {
+                    label: void,
+                    symbol: *symbol,
+                    loc: *loc,
+                    target: self.handler,
+                });
             }
             Expr::SetLocal(id, value) => {
                 self.expr(value);
@@ -382,12 +447,13 @@ impl Emitter<'_> {
             Expr::Progn(body) => self.body(body),
             Expr::And(exprs) => self.and_or(exprs, true),
             Expr::Or(exprs) => self.and_or(exprs, false),
-            Expr::While(test, body) => {
+            Expr::While(test, body, loc) => {
                 let (top, end) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
                 asm!(self.ops; =>top);
                 self.expr(test);
                 asm!(self.ops; test rax, rax; jz =>end);
                 self.body(body);
+                self.check_interrupt(Some(*loc));
                 // `while` is nil, which rax is when the test fails.
                 asm!(self.ops; jmp =>top; =>end);
             }
@@ -425,7 +491,148 @@ impl Emitter<'_> {
                 loc,
             } => self.inline(*op, *function, args, *loc),
             Expr::Closure(lambda) => self.closure(lambda),
+            Expr::ConditionCase {
+                var,
+                body,
+                handlers,
+                success,
+            } => self.condition_case(*var, body, handlers, success.as_deref()),
+            Expr::UnwindProtect(body, cleanup) => self.unwind_protect(body, cleanup),
+            Expr::Catch(tag, body) => self.catch(tag, body),
         }
+    }
+
+    /// `condition-case`: the body runs with this as its handler. On an
+    /// exit, each handler asks the runtime whether it handles it; one
+    /// that does takes the condition and runs.
+    fn condition_case(
+        &mut self,
+        var: Option<VarId>,
+        body: &Expr,
+        handlers: &[Handler],
+        success: Option<&[Expr]>,
+    ) {
+        if let Some(id) = var {
+            self.bind_slot(id);
+        }
+        let (caught, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        let outer = std::mem::replace(&mut self.handler, caught);
+        self.expr(body);
+        self.handler = outer;
+        if let Some(success) = success {
+            self.set_var(var);
+            self.body(success);
+        }
+        asm!(self.ops; jmp =>done; =>caught);
+        for handler in handlers {
+            let next = self.ops.new_dynamic_label();
+            asm!(self.ops; mov rdi, r12);
+            self.load(Rq::RSI, handler.conditions);
+            self.call_rust(rt_handles as *const ());
+            asm!(self.ops
+                ; test al, al
+                ; jz =>next
+                ; mov rdi, r12
+            );
+            self.call_rust(rt_take_condition as *const ());
+            self.set_var(var);
+            self.body(&handler.body);
+            asm!(self.ops; jmp =>done; =>next);
+        }
+        // Not this one's: on to the next handler out.
+        asm!(self.ops
+            ; mov rax, EXIT
+            ; jmp =>outer
+            ; =>done
+        );
+        if var.is_some() {
+            self.pop_slots(1);
+        }
+    }
+
+    /// Bind `var`, if any, to `rax` (in its slot, already taken).
+    fn set_var(&mut self, var: Option<VarId>) {
+        let Some(id) = var else {
+            return;
+        };
+        if self.vars[id].boxed() {
+            self.box_rax();
+        }
+        let slot = self.slots[id].unwrap();
+        asm!(self.ops; mov [r13 + slot], rax);
+    }
+
+    /// `unwind-protect`: however the body ends, its value or `EXIT` goes
+    /// in a slot, and an exit's details in three more, while the cleanup
+    /// runs. Then the value, or the exit again.
+    fn unwind_protect(&mut self, body: &Expr, cleanup: &[Expr]) {
+        let value = self.push_slots(4);
+        let exit = value + 8;
+        let (unwind, run, done) = (
+            self.ops.new_dynamic_label(),
+            self.ops.new_dynamic_label(),
+            self.ops.new_dynamic_label(),
+        );
+        let outer = std::mem::replace(&mut self.handler, unwind);
+        self.expr(body);
+        self.handler = outer;
+        asm!(self.ops
+            ; =>unwind
+            ; mov [r13 + value], rax
+            ; cmp rax, EXIT
+            ; jne =>run
+            ; mov rdi, r12
+            ; lea rsi, [r13 + exit]
+        );
+        self.call_rust(rt_save_exit as *const ());
+        asm!(self.ops; =>run);
+        // An exit from the cleanup itself replaces the saved one.
+        for e in cleanup {
+            self.expr(e);
+        }
+        asm!(self.ops
+            ; mov rax, [r13 + value]
+            ; cmp rax, EXIT
+            ; jne =>done
+            ; mov rdi, r12
+            ; lea rsi, [r13 + exit]
+        );
+        self.call_rust(rt_restore_exit as *const ());
+        asm!(self.ops
+            ; mov rax, EXIT
+            ; jmp =>outer
+            ; =>done
+        );
+        self.pop_slots(4);
+    }
+
+    /// `catch`: the tag is kept in a slot and registered with the runtime
+    /// while the body runs. However the body ends, the runtime unregisters
+    /// it and turns a throw to it into the thrown value.
+    fn catch(&mut self, tag: &Expr, body: &[Expr]) {
+        self.expr(tag);
+        let slot = self.push_slots(1);
+        asm!(self.ops
+            ; mov [r13 + slot], rax
+            ; mov rdi, r12
+            ; mov rsi, rax
+        );
+        self.call_rust(rt_push_catch as *const ());
+        let end = self.ops.new_dynamic_label();
+        let outer = std::mem::replace(&mut self.handler, end);
+        self.body(body);
+        self.handler = outer;
+        asm!(self.ops
+            ; =>end
+            ; mov rdi, r12
+            ; mov rsi, rax
+        );
+        self.call_rust(rt_end_catch as *const ());
+        asm!(self.ops
+            ; cmp rax, EXIT
+            ; je =>outer
+        );
+        self.pop_slots(1);
     }
 
     /// An open-coded primitive. The arguments go in a call frame, as for
@@ -469,6 +676,7 @@ impl Emitter<'_> {
                 callee,
                 nargs: args.len(),
                 loc,
+                target: self.handler,
             });
         }
         self.pop_slots(1 + args.len());
@@ -695,7 +903,12 @@ impl Emitter<'_> {
     fn set_global(&mut self, symbol: Value, value: &Expr, loc: LocId) {
         self.expr(value);
         let constant = self.ops.new_dynamic_label();
-        self.cold.push(Cold::SettingConstant(constant, symbol, loc));
+        self.cold.push(Cold::SettingConstant {
+            label: constant,
+            symbol,
+            loc,
+            target: self.handler,
+        });
         if symbol == Value::NIL || symbol == Value::T {
             // Immediates, with no cells to store into.
             asm!(self.ops; jmp =>constant);
@@ -781,30 +994,50 @@ impl Emitter<'_> {
         self.pop_slots(1 + args.len());
     }
 
-    /// After a call: on `EXIT`, record `loc` and return.
+    /// After a call: on `EXIT`, record `loc` and go to the handler.
     fn check_exit(&mut self, loc: LocId) {
-        let exit = self.ops.new_dynamic_label();
-        asm!(self.ops; cmp rax, EXIT; je =>exit);
-        self.cold.push(Cold::Exit(exit, loc));
+        self.check_exit_to(loc, self.handler);
     }
 
-    /// A cold path: signal its error (unless a call already did), record
-    /// the location, return `EXIT`.
+    fn check_exit_to(&mut self, loc: LocId, target: DynamicLabel) {
+        let label = self.ops.new_dynamic_label();
+        asm!(self.ops; cmp rax, EXIT; je =>label);
+        self.cold.push(Cold::Exit { label, loc, target });
+    }
+
+    /// A cold path. Those that end in an exit signal their error (unless
+    /// a call already did), record the location if they have one, and go
+    /// to their target with `EXIT`.
     fn cold(&mut self, cold: Cold) {
-        let loc = match cold {
-            Cold::Exit(label, loc) => {
+        let (loc, target) = match cold {
+            Cold::Exit { label, loc, target } => {
                 asm!(self.ops; =>label);
-                loc
+                (Some(loc), target)
             }
-            Cold::VoidVariable(label, symbol, loc) => {
+            Cold::VoidVariable {
+                label,
+                symbol,
+                loc,
+                target,
+            } => {
                 asm!(self.ops; =>label);
                 self.call_helper(rt_void_variable as *const (), Some(symbol));
-                loc
+                (Some(loc), target)
             }
-            Cold::SettingConstant(label, symbol, loc) => {
+            Cold::SettingConstant {
+                label,
+                symbol,
+                loc,
+                target,
+            } => {
                 asm!(self.ops; =>label);
                 self.call_helper(rt_setting_constant as *const (), Some(symbol));
-                loc
+                (Some(loc), target)
+            }
+            Cold::Interrupt { label, loc, target } => {
+                asm!(self.ops; =>label);
+                self.call_helper(rt_quit as *const (), None);
+                (loc, target)
             }
             Cold::Primitive {
                 label,
@@ -813,6 +1046,7 @@ impl Emitter<'_> {
                 callee,
                 nargs,
                 loc,
+                target,
             } => {
                 asm!(self.ops; =>label);
                 self.load(Rq::RCX, function);
@@ -824,7 +1058,7 @@ impl Emitter<'_> {
                     ; mov edx, nargs as i32
                     ; call QWORD [rcx + ENTRY]
                 );
-                self.check_exit(loc);
+                self.check_exit_to(loc, target);
                 asm!(self.ops; jmp =>back);
                 return;
             }
@@ -847,16 +1081,17 @@ impl Emitter<'_> {
                 return;
             }
         };
-        let note = address(rt_note_location as *const ());
-        let loc = loc as i32;
+        if let Some(loc) = loc {
+            asm!(self.ops
+                ; mov rdi, r12
+                ; mov rsi, r14
+                ; mov edx, loc as i32
+            );
+            self.call_rust(rt_note_location as *const ());
+        }
         asm!(self.ops
-            ; mov rdi, r12
-            ; mov rsi, r14
-            ; mov edx, loc
-            ; mov rax, QWORD note
-            ; call rax
             ; mov rax, EXIT
-            ; jmp =>self.ret
+            ; jmp =>target
         );
     }
 
@@ -997,6 +1232,52 @@ unsafe extern "sysv64" fn rt_make_closure(
     let arity = (t.min_args, t.max_args);
     let f = Function::new(n, t.entry, t.code, t.name.get(), arity, None);
     cx.heap.function(f, captured)
+}
+
+unsafe extern "sysv64" fn rt_quit(cx: *const Ctx) -> Value {
+    // SAFETY: compiled code passes its context.
+    let cx = unsafe { &*cx };
+    let _ = cx.quit();
+    Value::EXIT
+}
+
+/// Whether a `condition-case` handler for `conditions` handles the exit
+/// under way.
+unsafe extern "sysv64" fn rt_handles(cx: *const Ctx, conditions: Value) -> bool {
+    // SAFETY: compiled code passes its context.
+    unsafe { &*cx }.handles(conditions)
+}
+
+unsafe extern "sysv64" fn rt_take_condition(cx: *const Ctx) -> Value {
+    // SAFETY: compiled code passes its context.
+    unsafe { &*cx }.take_condition()
+}
+
+/// Save the exit under way in `out[..3]`.
+///
+/// # Safety
+/// `out` is three slots of the running frame.
+unsafe extern "sysv64" fn rt_save_exit(cx: *const Ctx, out: *mut [Value; 3]) {
+    // SAFETY: the caller's; the slots are written after `save_exit` has
+    // done its allocating.
+    unsafe { *out = (*cx).save_exit() };
+}
+
+/// # Safety
+/// `saved` is three slots `rt_save_exit` filled.
+unsafe extern "sysv64" fn rt_restore_exit(cx: *const Ctx, saved: *const [Value; 3]) {
+    // SAFETY: the caller's.
+    unsafe { (*cx).restore_exit(&*saved) };
+}
+
+unsafe extern "sysv64" fn rt_push_catch(cx: *const Ctx, tag: Value) {
+    // SAFETY: compiled code passes its context.
+    unsafe { &*cx }.push_catch(tag);
+}
+
+unsafe extern "sysv64" fn rt_end_catch(cx: *const Ctx, value: Value) -> Value {
+    // SAFETY: compiled code passes its context.
+    unsafe { &*cx }.end_catch(value)
 }
 
 unsafe extern "sysv64" fn rt_stack_overflow(cx: *const Ctx) -> Value {

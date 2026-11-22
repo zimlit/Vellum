@@ -366,6 +366,303 @@ fn inline_cons_collects() {
 }
 
 #[test]
+fn condition_case() {
+    check(&[
+        ("(condition-case nil 1 (error 2))", "1"),
+        ("(condition-case nil (car 1) (error 2))", "2"),
+        (
+            "(condition-case e (car 1) (error e))",
+            "(wrong-type-argument listp 1)",
+        ),
+        (
+            "(condition-case e (car 1) (void-variable 'no) (wrong-type-argument (cdr e)))",
+            "(listp 1)",
+        ),
+        (
+            "(condition-case nil (car 1) ((void-variable wrong-type-argument) 'yes))",
+            "yes",
+        ),
+        ("(condition-case nil (car 1) (t 'any))", "any"),
+        ("(condition-case nil (car 1) (error))", "nil"),
+        // A condition matches its parents (`error-conditions`).
+        (
+            "(condition-case nil (signal 'overflow-error nil) (arith-error 'parent))",
+            "parent",
+        ),
+        // A symbol with no conditions matches only `t`.
+        (
+            "(condition-case e (signal 'mine '(1 2)) (error 'no) (t e))",
+            "(mine 1 2)",
+        ),
+        (
+            "(condition-case v (+ 1 2) (:success (list 'ok v)) (error 'no))",
+            "(ok 3)",
+        ),
+        // From a function further down.
+        (
+            "(fset 'f (lambda (x) (car x))) (condition-case nil (list (f 1)) (error 'caught))",
+            "caught",
+        ),
+        // Not the inner one's, so the outer one's.
+        (
+            "(condition-case nil
+               (condition-case nil (car 1) (void-variable 'inner))
+               (error 'outer))",
+            "outer",
+        ),
+        // An error in a handler goes to the next one out.
+        (
+            "(condition-case nil (condition-case nil (car 1) (error (car 2))) (error 'outer))",
+            "outer",
+        ),
+        // The variable is lexical: a closure can capture it.
+        (
+            "(funcall (condition-case e (car 1) (error (lambda () (car e)))))",
+            "wrong-type-argument",
+        ),
+        // Errors from compiled code, not calls.
+        (
+            "(condition-case e undefined (void-variable (cdr e)))",
+            "(undefined)",
+        ),
+        (
+            "(let ((x 'a)) (condition-case nil (1+ x) (wrong-type-argument 'slow)))",
+            "slow",
+        ),
+        (
+            "(condition-case nil (setq nil 1) (setting-constant 'constant))",
+            "constant",
+        ),
+        (
+            "(let ((i 0) (n 0))
+               (while (< i 5)
+                 (condition-case nil (car i) (error (setq n (1+ n))))
+                 (setq i (1+ i)))
+               n)",
+            "5",
+        ),
+        // Slots in use around it are left alone.
+        (
+            "(list 1 (condition-case nil (car 1) (error 2)) 3)",
+            "(1 2 3)",
+        ),
+    ]);
+}
+
+#[test]
+fn unwind_protect() {
+    check(&[
+        ("(unwind-protect 1 2 3)", "1"),
+        (
+            "(let ((log nil))
+               (unwind-protect (setq log (cons 'body log)) (setq log (cons 'cleanup log)))
+               log)",
+            "(cleanup body)",
+        ),
+        (
+            "(let ((log nil)) (condition-case nil (unwind-protect (car 1) (setq log 'cleaned)) (error log)))",
+            "cleaned",
+        ),
+        // The exit survives a cleanup that handles an error of its own...
+        (
+            "(condition-case e
+               (unwind-protect (car 1) (condition-case nil (car 2) (error nil)))
+               (error e))",
+            "(wrong-type-argument listp 1)",
+        ),
+        // ...but an error from the cleanup replaces it.
+        (
+            "(condition-case e (unwind-protect (car 1) (cdr 'x)) (error e))",
+            "(wrong-type-argument listp x)",
+        ),
+        (
+            "(let ((log nil))
+               (list (catch 'done (unwind-protect (throw 'done 1) (setq log 'cleaned))) log))",
+            "(1 cleaned)",
+        ),
+    ]);
+    // The saved exit keeps its location.
+    each_runtime(|rt| {
+        let e = rt
+            .eval_str("(unwind-protect\n (car 1)\n (list 2))", None)
+            .unwrap_err();
+        assert_eq!(e.to_string(), "2:2: Wrong type argument: listp, 1");
+    });
+}
+
+#[test]
+fn catch_throw() {
+    check(&[
+        ("(catch 'x 1)", "1"),
+        ("(catch 'x (throw 'x 2) 3)", "2"),
+        ("(catch 'outer (catch 'inner (throw 'outer 1)) 2)", "1"),
+        // The innermost catch for the tag.
+        ("(catch 'x (catch 'x (throw 'x 1)) 2)", "2"),
+        (
+            "(fset 'thrower (lambda (v) (throw 'tag v))) (catch 'tag (list (thrower 5)))",
+            "5",
+        ),
+        // Tags compare with `eq`, and are evaluated.
+        (
+            "(let ((tag (list 1))) (catch tag (throw tag 'found)))",
+            "found",
+        ),
+        // Through a primitive.
+        ("(catch 'x (funcall #'throw 'x 3))", "3"),
+        // `condition-case` doesn't handle throws, even with `t`.
+        (
+            "(catch 'x (condition-case nil (throw 'x 1) (t 'wrong)))",
+            "1",
+        ),
+        // A throw with no catch is an error at the throw.
+        (
+            "(condition-case e (throw 'nowhere 1) (no-catch e))",
+            "(no-catch nowhere 1)",
+        ),
+        (
+            "(catch 'x (condition-case e (throw 'y 1) (no-catch (throw 'x (cdr e)))))",
+            "(y 1)",
+        ),
+    ]);
+    each_runtime(|rt| {
+        assert!(eval(rt, "(catch 'x (car 1))").is_err());
+        assert!(rt.catches.borrow().is_empty(), "catches left on an error");
+    });
+}
+
+#[test]
+fn handler_errors() {
+    let cases = [
+        (
+            "(throw 'nowhere 1)",
+            "(no-catch nowhere 1)",
+            "No catch for tag: nowhere, 1",
+        ),
+        ("(signal 'quit nil)", "(quit)", "Quit"),
+        ("(signal 'mine '(1))", "(mine 1)", "peculiar error: 1"),
+        (
+            "(condition-case 1 x)",
+            "(wrong-type-argument symbolp 1)",
+            "Wrong type argument: symbolp, 1",
+        ),
+        (
+            "(condition-case nil 1 2)",
+            "(error \"Invalid condition handler: 2\")",
+            "Invalid condition handler: 2",
+        ),
+        (
+            "(condition-case nil)",
+            "(wrong-number-of-arguments condition-case 1)",
+            "Wrong number of arguments: condition-case, 1",
+        ),
+        (
+            "(catch)",
+            "(wrong-number-of-arguments catch 0)",
+            "Wrong number of arguments: catch, 0",
+        ),
+    ];
+    each_runtime(|rt| {
+        for (src, condition, message) in cases {
+            let e = rt.eval_str(src, None).unwrap_err();
+            assert_eq!(e.condition, condition, "{src}");
+            assert_eq!(e.message, message, "{src}");
+        }
+    });
+}
+
+#[test]
+fn deep_recursion() {
+    each_runtime(|rt| {
+        // Straight recursion, and through a primitive (Rust frames at
+        // every level): an error, not a crash.
+        let f = "(fset 'f (lambda (n) (1+ (f (1+ n)))))";
+        let g = "(fset 'g (lambda (n) (funcall #'g (1+ n))))";
+        for src in [format!("{f} (f 0)"), format!("{g} (g 0)")] {
+            let e = eval(rt, &src).unwrap_err();
+            assert_eq!(e.condition, "(excessive-lisp-nesting)");
+            assert_eq!(e.message, "Lisp nesting too deep");
+        }
+        assert_eq!(
+            eval(
+                rt,
+                "(condition-case nil (f 0) (excessive-lisp-nesting 'deep))"
+            )
+            .unwrap(),
+            "deep"
+        );
+        assert_eq!(eval(rt, "(list 1 2)").unwrap(), "(1 2)");
+        assert_eq!(rt.heap().stack.live().len(), 0);
+    });
+}
+
+#[test]
+fn machine_stack_limit() {
+    // A small stack runs out before the Lisp stack does, so this is the
+    // machine stack check.
+    let thread = std::thread::Builder::new().stack_size(512 << 10);
+    let condition = thread
+        .spawn(|| {
+            let rt = Runtime::new();
+            let src = "(fset 'f (lambda (n) (1+ (f (1+ n))))) (f 0)";
+            eval(&rt, src).unwrap_err().condition
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(condition, "(excessive-lisp-nesting)");
+}
+
+#[test]
+fn interrupts() {
+    let rt = Runtime::new();
+    let handle = rt.interrupt_handle();
+    // Set while nothing runs: the next form's entry check quits, once.
+    handle.interrupt();
+    let e = eval(&rt, "(list 1)").unwrap_err();
+    assert_eq!(
+        (e.condition.as_str(), e.message.as_str()),
+        ("(quit)", "Quit")
+    );
+    assert_eq!(eval(&rt, "(list 1)").unwrap(), "(1)");
+
+    // Set from Lisp, to know exactly where it's seen.
+    rt.defun("interrupt-me", 0, Some(0), |cx, _| {
+        cx.interrupt.store(true, Ordering::Relaxed);
+        Ok(Value::NIL)
+    });
+    let e = eval(&rt, "(progn\n (while t (interrupt-me)))").unwrap_err();
+    assert_eq!(e.to_string(), "2:2: Quit");
+    for (src, want) in [
+        // At a function's entry; `t` and `quit` handle it...
+        (
+            "(condition-case nil (progn (interrupt-me) (funcall (lambda () 1))) (t 'stopped))",
+            "stopped",
+        ),
+        (
+            "(condition-case nil (while t (interrupt-me)) (quit 'stopped))",
+            "stopped",
+        ),
+    ] {
+        assert_eq!(eval(&rt, src).unwrap(), want, "{src}");
+    }
+    // ...`error` doesn't.
+    let src = "(condition-case nil (while t (interrupt-me)) (error 'swallowed))";
+    assert_eq!(eval(&rt, src).unwrap_err().condition, "(quit)");
+
+    // From another thread, stopping a loop that would never end; cleanups
+    // run on the way out.
+    let h = handle.clone();
+    let interrupter = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        h.interrupt();
+    });
+    let src = "(setq cleaned nil) (unwind-protect (while t) (setq cleaned t))";
+    assert_eq!(eval(&rt, src).unwrap_err().condition, "(quit)");
+    interrupter.join().unwrap();
+    assert_eq!(eval(&rt, "cleaned").unwrap(), "t");
+}
+
+#[test]
 fn functions_print() {
     let rt = Runtime::new();
     let car = rt

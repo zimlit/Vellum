@@ -63,6 +63,9 @@ impl fmt::Display for Pos {
 pub struct ReadError {
     pub pos: Pos,
     pub message: String,
+    /// The input ended in the middle of something: more text could make
+    /// it valid (for a REPL deciding whether to read another line).
+    pub incomplete: bool,
 }
 
 impl fmt::Display for ReadError {
@@ -297,7 +300,7 @@ impl<'h, 's> Reader<'h, 's> {
             self.next();
             if c == '\\' {
                 let Some(c) = self.next() else {
-                    return Err(self.error(at, "end of input after `\\`"));
+                    return Err(self.end_of_input(at, "end of input after `\\`"));
                 };
                 token.push(c);
                 escaped = true;
@@ -314,7 +317,7 @@ impl<'h, 's> Reader<'h, 's> {
         loop {
             let at = self.pos();
             match self.next() {
-                None => return Err(self.error(start, "end of input inside a string")),
+                None => return Err(self.end_of_input(start, "end of input inside a string")),
                 Some('"') => break,
                 Some('\\') => {
                     let Some(code) = self.escape(true, at)? else {
@@ -335,7 +338,7 @@ impl<'h, 's> Reader<'h, 's> {
     /// The rest of a character after `?`.
     fn character(&mut self, start: Pos) -> Result<Root<'h>, ReadError> {
         let code = match self.next() {
-            None => return Err(self.error(start, "end of input after `?`")),
+            None => return Err(self.end_of_input(start, "end of input after `?`")),
             Some('\\') => self
                 .escape(false, start)?
                 .expect("only strings drop escapes"),
@@ -356,7 +359,7 @@ impl<'h, 's> Reader<'h, 's> {
     /// escapes a string drops.
     fn escape(&mut self, in_string: bool, at: Pos) -> Result<Option<i64>, ReadError> {
         let Some(c) = self.next() else {
-            return Err(self.error(at, "end of input after `\\`"));
+            return Err(self.end_of_input(at, "end of input after `\\`"));
         };
         let modifier = match c {
             'M' => META,
@@ -415,7 +418,7 @@ impl<'h, 's> Reader<'h, 's> {
     /// The character a modifier applies to (after `\C-`, `\M-`, ...).
     fn modified(&mut self, in_string: bool, at: Pos) -> Result<i64, ReadError> {
         match self.next() {
-            None => Err(self.error(at, "end of input inside a character")),
+            None => Err(self.end_of_input(at, "end of input inside a character")),
             Some('\\') => self
                 .escape(in_string, at)?
                 .ok_or_else(|| self.error(at, "a modifier needs a character")),
@@ -558,7 +561,7 @@ impl<'h, 's> Reader<'h, 's> {
     }
 
     fn unclosed(&self, what: &str, start: Pos) -> ReadError {
-        self.error(
+        self.end_of_input(
             self.pos(),
             format!("end of input inside a {what} opened at {start}"),
         )
@@ -568,6 +571,14 @@ impl<'h, 's> Reader<'h, 's> {
         ReadError {
             pos,
             message: message.into(),
+            incomplete: false,
+        }
+    }
+
+    fn end_of_input(&self, pos: Pos, message: impl Into<String>) -> ReadError {
+        ReadError {
+            incomplete: true,
+            ..self.error(pos, message)
         }
     }
 }

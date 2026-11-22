@@ -26,13 +26,29 @@
 //! with it and, if equal, returns it in turn. In Rust the same thing is
 //! `Result<Value, Exit>`: [`Exit`] says an exit is under way and the
 //! details are in the runtime, so `?` passes it on.
+//!
+//! An exit is a signal (an error, or `quit`) or a `throw`. On the way up,
+//! compiled code stops at the handlers in its own frame: `condition-case`
+//! checks the signal against its conditions, `catch` the throw against
+//! its tag, and `unwind-protect` runs its cleanup and carries on. `throw`
+//! checks first that a `catch` for its tag is active; if none is, it
+//! signals `no-catch` instead, which a `condition-case` can handle.
+//!
+//! # Interrupts
+//!
+//! An [`InterruptHandle`] sets a flag that compiled code checks at every
+//! function entry and at the end of each time round a `while` loop; then
+//! it signals `quit`. `quit` isn't an `error`, so a `condition-case`
+//! handling `error` doesn't stop it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::compile::{self, INLINE, Inline, Special};
 use crate::heap::{Heap, Root};
@@ -122,6 +138,9 @@ symbols! {
     wrong_type_argument = "wrong-type-argument",
     overflow_error = "overflow-error",
     excessive_lisp_nesting = "excessive-lisp-nesting",
+    quit = "quit",
+    no_catch = "no-catch",
+    success = ":success",
     listp = "listp",
     symbolp = "symbolp",
     numberp = "number-or-marker-p",
@@ -167,7 +186,40 @@ const ERRORS: &[(&[&str], &str)] = &[
         "Lisp nesting too deep",
     ),
     (&["invalid-read-syntax", "error"], "Invalid read syntax"),
+    (&["no-catch", "error"], "No catch for tag"),
+    (&["quit"], "Quit"),
 ];
+
+/// What kind of exit is under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitKind {
+    /// The exit slots hold the error symbol and its data.
+    Signal,
+    /// They hold the tag and the value.
+    Throw,
+}
+
+impl ExitKind {
+    /// As a fixnum, for saving it in a Lisp value.
+    fn code(self) -> i64 {
+        match self {
+            ExitKind::Signal => 0,
+            ExitKind::Throw => 1,
+        }
+    }
+}
+
+/// Lets another thread stop the Lisp code running in a [`Runtime`]: it
+/// signals `quit` at the next function entry or loop iteration. If no Lisp
+/// is running, the next Lisp that runs quits at once.
+#[derive(Clone, Debug)]
+pub struct InterruptHandle(Arc<AtomicBool>);
+
+impl InterruptHandle {
+    pub fn interrupt(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// The state compiled code and primitives run against. Primitives get a
 /// `&Ctx`; a [`Runtime`] owns one.
@@ -179,10 +231,21 @@ pub struct Ctx {
     /// slot holding the primitive (kept even if the symbol is redefined).
     pub(crate) inline: HashMap<Value, (Inline, usize)>,
     /// Permanent root slots for the exit under way: the error symbol and
-    /// its data.
+    /// its data, or the tag and the value.
     exit_symbol: usize,
     exit_data: usize,
+    exit_kind: Cell<ExitKind>,
     exit_location: RefCell<Option<Location>>,
+    /// The tags of the active `catch`es, innermost last. Each is also in
+    /// a slot of the frame running the `catch`, which keeps it alive.
+    catches: RefCell<Vec<Value>>,
+    interrupt: Arc<AtomicBool>,
+    /// The flag inside `interrupt`, for compiled code to read.
+    pub(crate) interrupt_flag: *const AtomicBool,
+    /// How low compiled code lets the machine stack go
+    /// (`native_stack.rs`). A `Runtime` isn't `Send`, so it stays on the
+    /// thread whose stack this is.
+    pub(crate) native_limit: usize,
 }
 
 impl Ctx {
@@ -194,8 +257,23 @@ impl Ctx {
 
     /// Signal the error `symbol` with `data` (a list), as Lisp's `signal`.
     pub fn signal(&self, symbol: Value, data: Value) -> Exit {
+        self.start_exit(ExitKind::Signal, symbol, data)
+    }
+
+    /// Throw `value` to the innermost `catch` for `tag`, as Lisp's
+    /// `throw`; with no such `catch`, signal `no-catch`.
+    pub fn throw(&self, tag: Value, value: Value) -> Exit {
+        if self.catches.borrow().contains(&tag) {
+            self.start_exit(ExitKind::Throw, tag, value)
+        } else {
+            self.signal_with(self.syms.no_catch, &[tag, value])
+        }
+    }
+
+    fn start_exit(&self, kind: ExitKind, symbol: Value, data: Value) -> Exit {
         self.heap.set_slot(self.exit_symbol, symbol);
         self.heap.set_slot(self.exit_data, data);
+        self.exit_kind.set(kind);
         *self.exit_location.borrow_mut() = None;
         Exit(())
     }
@@ -231,10 +309,134 @@ impl Ctx {
         self.exit_location.borrow_mut().get_or_insert(location);
     }
 
-    /// The exit under way, as an [`Error`].
-    fn take_error(&self) -> Error {
+    /// Signal `quit` for an interrupt, clearing the flag.
+    pub(crate) fn quit(&self) -> Exit {
+        self.interrupt.store(false, Ordering::Relaxed);
+        self.signal(self.syms.quit, Value::NIL)
+    }
+
+    // ---- Handlers (called by compiled code) ----
+
+    /// Whether a `condition-case` handler for `conditions` (a condition,
+    /// a list of them, or `t` for any) handles the exit under way.
+    pub(crate) fn handles(&self, conditions: Value) -> bool {
+        if self.exit_kind.get() != ExitKind::Signal {
+            return false;
+        }
+        if conditions == Value::T {
+            return true;
+        }
+        let symbol = self.heap.slot(self.exit_symbol);
+        let ours = self.get(symbol, self.syms.error_conditions);
+        let has = |condition| self.list_contains(ours, condition);
+        if self.heap.as_cons(conditions).is_none() {
+            return has(conditions);
+        }
+        let mut list = conditions;
+        while let Some(cons) = self.heap.as_cons(list) {
+            if has(cons.car()) {
+                return true;
+            }
+            list = cons.cdr();
+        }
+        false
+    }
+
+    fn list_contains(&self, mut list: Value, v: Value) -> bool {
+        while let Some(cons) = self.heap.as_cons(list) {
+            if cons.car() == v {
+                return true;
+            }
+            list = cons.cdr();
+        }
+        false
+    }
+
+    /// End the signal under way, handled: its condition,
+    /// `(SYMBOL . DATA)`.
+    pub(crate) fn take_condition(&self) -> Value {
+        self.exit_location.borrow_mut().take();
         let symbol = self.heap.slot(self.exit_symbol);
         let data = self.heap.slot(self.exit_data);
+        self.heap.cons(symbol, data)
+    }
+
+    /// The exit under way as three values, for `unwind-protect` to keep
+    /// in its frame while its cleanup runs (which may signal and handle
+    /// errors of its own): the symbol or tag, the data or value, and
+    /// `(KIND FILE LINE . COL)` or `(KIND)`.
+    pub(crate) fn save_exit(&self) -> [Value; 3] {
+        let heap = &self.heap;
+        let kind = Value::fixnum(self.exit_kind.get().code()).unwrap();
+        let state = match &*self.exit_location.borrow() {
+            Some(Location { file, pos }) => {
+                let file = file.as_ref().map_or(Value::NIL, |f| heap.string(f));
+                let line = Value::fixnum(pos.line.into()).unwrap();
+                let col = Value::fixnum(pos.col.into()).unwrap();
+                heap.list_star(&[kind, file, line], col)
+            }
+            None => heap.list(&[kind]),
+        };
+        [
+            heap.slot(self.exit_symbol),
+            heap.slot(self.exit_data),
+            state,
+        ]
+    }
+
+    /// Make `saved` (from [`Ctx::save_exit`]) the exit under way again.
+    pub(crate) fn restore_exit(&self, saved: &[Value; 3]) {
+        let heap = &self.heap;
+        let number = |v: Value| v.as_fixnum().expect("saved exit") as u32;
+        let state = heap.as_cons(saved[2]).expect("saved exit");
+        let kind = if state.car().as_fixnum() == Some(ExitKind::Throw.code()) {
+            ExitKind::Throw
+        } else {
+            ExitKind::Signal
+        };
+        // (FILE LINE . COL)
+        let location = heap.as_cons(state.cdr()).map(|file| {
+            let pos = heap.as_cons(file.cdr()).expect("saved exit");
+            Location {
+                file: heap.as_str(file.car()).map(Rc::from),
+                pos: Pos {
+                    line: number(pos.car()),
+                    col: number(pos.cdr()),
+                },
+            }
+        });
+        let _ = self.start_exit(kind, saved[0], saved[1]);
+        *self.exit_location.borrow_mut() = location;
+    }
+
+    pub(crate) fn push_catch(&self, tag: Value) {
+        self.catches.borrow_mut().push(tag);
+    }
+
+    /// Leave the innermost `catch`, whose body gave `value`. If that's an
+    /// exit, and a throw to this `catch`'s tag, the thrown value instead.
+    pub(crate) fn end_catch(&self, value: Value) -> Value {
+        let tag = self.catches.borrow_mut().pop().expect("in a catch");
+        if value == Value::EXIT
+            && self.exit_kind.get() == ExitKind::Throw
+            && self.heap.slot(self.exit_symbol) == tag
+        {
+            self.exit_location.borrow_mut().take();
+            return self.heap.slot(self.exit_data);
+        }
+        value
+    }
+
+    /// The exit under way, as an [`Error`].
+    fn take_error(&self) -> Error {
+        let mut symbol = self.heap.slot(self.exit_symbol);
+        let mut data = self.heap.slot(self.exit_data);
+        if self.exit_kind.get() == ExitKind::Throw {
+            // `throw` checks for a `catch`, so this means Rust code threw
+            // past the outermost one.
+            data = self.heap.list(&[symbol, data]);
+            symbol = self.syms.no_catch;
+        }
         let condition = self.heap.cons(symbol, data);
         Error {
             condition: prin1(&self.heap, condition),
@@ -413,6 +615,7 @@ impl Runtime {
         let special_forms = compile::special_forms(&heap);
         let exit_symbol = heap.permanent_root(Value::NIL);
         let exit_data = heap.permanent_root(Value::NIL);
+        let interrupt = Arc::new(AtomicBool::new(false));
         let mut cx = Box::new(Ctx {
             heap,
             syms,
@@ -420,7 +623,12 @@ impl Runtime {
             inline: HashMap::new(),
             exit_symbol,
             exit_data,
+            exit_kind: Cell::new(ExitKind::Signal),
             exit_location: RefCell::new(None),
+            catches: RefCell::default(),
+            interrupt_flag: Arc::as_ptr(&interrupt),
+            interrupt,
+            native_limit: crate::native_stack::limit(),
         });
         define_errors(&cx);
         crate::primitives::define(&cx);
@@ -469,6 +677,11 @@ impl Runtime {
                 .map_err(|_| cx.take_error())?;
             result.set(value);
         }
+    }
+
+    /// A handle for stopping this runtime's Lisp from another thread.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        InterruptHandle(self.cx.interrupt.clone())
     }
 
     /// Evaluate the file at `path`.

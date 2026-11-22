@@ -39,6 +39,8 @@ pub(crate) fn define(cx: &Ctx) {
     cx.defun("<=", 1, None, |cx, a| compare(cx, a, Ordering::is_le));
     cx.defun(">=", 1, None, |cx, a| compare(cx, a, Ordering::is_ge));
     cx.defun("funcall", 1, None, |cx, a| cx.funcall(a[0], &a[1..]));
+    cx.defun("signal", 2, Some(2), |cx, a| Err(cx.signal(a[0], a[1])));
+    cx.defun("throw", 2, Some(2), |cx, a| Err(cx.throw(a[0], a[1])));
     cx.defun("fset", 2, Some(2), fset);
     cx.defun("garbage-collect", 0, Some(0), |cx, _| {
         cx.heap.collect();

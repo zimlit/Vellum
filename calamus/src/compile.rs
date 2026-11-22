@@ -50,6 +50,9 @@ pub(crate) enum Special {
     /// A macro in Emacs, `(function (lambda ...))`; special here until
     /// there are macros.
     Lambda,
+    ConditionCase,
+    UnwindProtect,
+    Catch,
 }
 
 /// The special forms, by their symbols.
@@ -68,6 +71,9 @@ pub(crate) fn special_forms(heap: &Heap) -> HashMap<Value, Special> {
         ("cond", Special::Cond),
         ("prog1", Special::Prog1),
         ("lambda", Special::Lambda),
+        ("condition-case", Special::ConditionCase),
+        ("unwind-protect", Special::UnwindProtect),
+        ("catch", Special::Catch),
     ]
     .into_iter()
     .map(|(name, form)| (heap.intern(name), form))
@@ -174,7 +180,8 @@ pub(crate) enum Expr {
     Progn(Vec<Expr>),
     And(Vec<Expr>),
     Or(Vec<Expr>),
-    While(Box<Expr>, Vec<Expr>),
+    /// The location is for an interrupt at the end of an iteration.
+    While(Box<Expr>, Vec<Expr>, LocId),
     Prog1(Box<Expr>, Vec<Expr>),
     /// Bind the variables in order, each to its expression's value, then
     /// evaluate the body. (`let` and `let*` differ only in scope, which
@@ -194,6 +201,28 @@ pub(crate) enum Expr {
     },
     /// A closure over the current values of the variables it captures.
     Closure(Box<Lambda>),
+    /// `(condition-case VAR BODY HANDLERS...)`: `body`'s value, or if it
+    /// signals, the first handler for the condition's value, with `var`
+    /// bound to the condition. `success`, if any, runs with `var` bound
+    /// to `body`'s value when it doesn't signal.
+    ConditionCase {
+        var: Option<VarId>,
+        body: Box<Expr>,
+        handlers: Vec<Handler>,
+        success: Option<Vec<Expr>>,
+    },
+    /// `(unwind-protect BODY CLEANUP...)`: the cleanup runs however
+    /// `body` ends.
+    UnwindProtect(Box<Expr>, Vec<Expr>),
+    /// `(catch TAG BODY...)`.
+    Catch(Box<Expr>, Vec<Expr>),
+}
+
+/// A `condition-case` handler.
+pub(crate) struct Handler {
+    /// A condition, a list of them, or `t` for any (part of the form).
+    pub(crate) conditions: Value,
+    pub(crate) body: Vec<Expr>,
 }
 
 /// What a call calls.
@@ -391,10 +420,14 @@ impl Compiler<'_> {
         let n = args.len();
         let (min, max) = match special {
             Special::Quote | Special::Function => (1, Some(1)),
-            Special::If => (2, None),
-            Special::Let | Special::LetStar | Special::While | Special::Prog1 | Special::Lambda => {
-                (1, None)
-            }
+            Special::If | Special::ConditionCase => (2, None),
+            Special::Let
+            | Special::LetStar
+            | Special::While
+            | Special::Prog1
+            | Special::Lambda
+            | Special::UnwindProtect
+            | Special::Catch => (1, None),
             _ => (0, None),
         };
         if n < min || max.is_some_and(|max| n > max) {
@@ -415,12 +448,67 @@ impl Compiler<'_> {
             Special::Let => self.let_form(args, false)?,
             Special::LetStar => self.let_form(args, true)?,
             Special::Setq => self.setq(name, args)?,
-            Special::While => Expr::While(Box::new(self.expr(args[0])?), self.exprs(&args[1..])?),
+            Special::While => {
+                let loc = self.loc();
+                Expr::While(Box::new(self.expr(args[0])?), self.exprs(&args[1..])?, loc)
+            }
             Special::And => Expr::And(self.exprs(args)?),
             Special::Or => Expr::Or(self.exprs(args)?),
             Special::Cond => self.cond(args)?,
             Special::Prog1 => Expr::Prog1(Box::new(self.expr(args[0])?), self.exprs(&args[1..])?),
+            Special::ConditionCase => self.condition_case(args)?,
+            Special::UnwindProtect => {
+                Expr::UnwindProtect(Box::new(self.expr(args[0])?), self.exprs(&args[1..])?)
+            }
+            Special::Catch => Expr::Catch(Box::new(self.expr(args[0])?), self.exprs(&args[1..])?),
         })
+    }
+
+    /// `(condition-case VAR BODY HANDLERS...)`: each handler is
+    /// `(CONDITIONS BODY...)`, or `(:success BODY...)`. `VAR` (unless
+    /// `nil`) is in scope in the handlers, not in `BODY`.
+    fn condition_case(&mut self, args: &[Value]) -> Result<Expr, Exit> {
+        let body = Box::new(self.expr(args[1])?);
+        let outer = self.scope.len();
+        let var = if args[0].is_nil() {
+            None
+        } else {
+            let id = self.bind(args[0])?;
+            self.scope.push((args[0], id));
+            Some(id)
+        };
+        let handlers = self.handlers(&args[2..]);
+        self.scope.truncate(outer);
+        let (handlers, success) = handlers?;
+        Ok(Expr::ConditionCase {
+            var,
+            body,
+            handlers,
+            success,
+        })
+    }
+
+    /// `condition-case`'s handlers, and its `:success` body if it has one.
+    fn handlers(&mut self, forms: &[Value]) -> Result<(Vec<Handler>, Option<Vec<Expr>>), Exit> {
+        let mut handlers = Vec::new();
+        let mut success = None;
+        for &form in forms {
+            if self.cx.heap.as_cons(form).is_none() {
+                let message = format!("Invalid condition handler: {}", prin1(&self.cx.heap, form));
+                return Err(self.fail_message(&message));
+            }
+            let parts = self.elements(form)?;
+            let body = self.exprs(&parts[1..])?;
+            if parts[0] == self.cx.syms.success {
+                success = Some(body);
+            } else {
+                handlers.push(Handler {
+                    conditions: parts[0],
+                    body,
+                });
+            }
+        }
+        Ok((handlers, success))
     }
 
     fn exprs(&mut self, forms: &[Value]) -> Result<Vec<Expr>, Exit> {
