@@ -346,27 +346,14 @@ impl Heap {
 
     /// Keep `v` alive until the handle is dropped.
     pub fn root(&self, v: Value) -> Root<'_> {
-        let mut roots = self.roots.borrow_mut();
-        let slot = match roots.free.pop() {
-            Some(slot) => {
-                roots.slots[slot] = v;
-                slot
-            }
-            None => {
-                roots.slots.push(v);
-                roots.slots.len() - 1
-            }
-        };
+        let slot = self.roots.borrow_mut().alloc(v);
         Root { heap: self, slot }
     }
 
     /// A root slot that lasts as long as the heap, for the runtime's own
     /// state. Read and write it with [`Heap::slot`] and [`Heap::set_slot`].
     pub(crate) fn permanent_root(&self, v: Value) -> usize {
-        let root = self.root(v);
-        let slot = root.slot;
-        std::mem::forget(root);
-        slot
+        self.roots.borrow_mut().alloc(v)
     }
 
     pub(crate) fn slot(&self, slot: usize) -> Value {
@@ -733,6 +720,22 @@ impl Marker {
 struct Roots {
     slots: Vec<Value>,
     free: Vec<usize>,
+}
+
+impl Roots {
+    /// A slot holding `v`, reusing a freed one if there is one.
+    fn alloc(&mut self, v: Value) -> usize {
+        match self.free.pop() {
+            Some(slot) => {
+                self.slots[slot] = v;
+                slot
+            }
+            None => {
+                self.slots.push(v);
+                self.slots.len() - 1
+            }
+        }
+    }
 }
 
 /// A value the collector keeps alive while this handle exists.
