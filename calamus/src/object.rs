@@ -181,6 +181,12 @@ pub(crate) const MANY: u32 = u32::MAX;
 /// A function: JIT-compiled Lisp, or a primitive written in Rust. Either
 /// way it's called the same way, through `entry` (`runtime.rs` has the
 /// calling convention).
+///
+/// A closure is a function with captured values: each is a variable's
+/// value, or for a variable that's assigned after capture, the box (a
+/// cons, value in the car) the variable lives in. Each `lambda` has a
+/// template, a function with nothing captured, that closures are copied
+/// from.
 #[repr(C)]
 pub(crate) struct Function {
     header: u64,
@@ -198,6 +204,9 @@ pub(crate) struct Function {
 }
 
 pub(crate) const FUNCTION_ENTRY: usize = offset_of!(Function, entry);
+/// Where a function's captured values start.
+pub(crate) const FUNCTION_CAPTURED: usize = size_of::<Function>();
+pub(crate) const CONS_CAR: usize = offset_of!(Cons, car);
 
 impl Function {
     pub(crate) fn new(

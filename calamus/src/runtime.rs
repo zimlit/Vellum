@@ -125,6 +125,10 @@ symbols! {
     listp = "listp",
     symbolp = "symbolp",
     numberp = "number-or-marker-p",
+    lambda = "lambda",
+    funcall = "funcall",
+    and_optional = "&optional",
+    and_rest = "&rest",
 }
 
 /// The standard errors: each one's conditions (itself first) and message.
@@ -210,6 +214,12 @@ impl Ctx {
     /// `(wrong-type-argument PREDICATE VALUE)`.
     pub(crate) fn wrong_type(&self, predicate: Value, v: Value) -> Exit {
         self.signal_with(self.syms.wrong_type_argument, &[predicate, v])
+    }
+
+    /// `(wrong-number-of-arguments FUNCTION NARGS)`.
+    pub(crate) fn wrong_args(&self, function: Value, nargs: usize) -> Exit {
+        let n = Value::fixnum(nargs as i64).unwrap();
+        self.signal_with(self.syms.wrong_number_of_arguments, &[function, n])
     }
 
     /// Record where the exit under way came from, unless something closer
@@ -363,8 +373,7 @@ pub(crate) unsafe extern "sysv64" fn subr(cx: *const Ctx, args: *mut Value, narg
     let (function, _) = cx.heap.as_function(f).expect("a primitive");
     let n = nargs as u32;
     if n < function.min_args || (function.max_args != MANY && n > function.max_args) {
-        let count = Value::fixnum(nargs as i64).unwrap();
-        let _ = cx.signal_with(cx.syms.wrong_number_of_arguments, &[f, count]);
+        let _ = cx.wrong_args(f, nargs);
         return Value::EXIT;
     }
     let primitive = function.primitive.expect("a primitive");

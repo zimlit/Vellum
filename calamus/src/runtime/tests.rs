@@ -135,6 +135,117 @@ fn calls() {
 }
 
 #[test]
+fn lambdas() {
+    check(&[
+        ("(funcall (lambda () 1))", "1"),
+        ("(funcall (lambda ()))", "nil"),
+        ("((lambda (x) x) 1)", "1"),
+        ("(funcall #'(lambda (x y) (list x y)) 1 2)", "(1 2)"),
+        ("(funcall (lambda (x) \"doc\" x) 1)", "1"),
+        ("(funcall (lambda (&optional a b) (list a b)))", "(nil nil)"),
+        (
+            "(funcall (lambda (a &optional b c) (list a b c)) 1 2)",
+            "(1 2 nil)",
+        ),
+        ("(funcall (lambda (&rest r) r))", "nil"),
+        (
+            "(funcall (lambda (a &optional b &rest r) (list a b r)) 1 2 3 4)",
+            "(1 2 (3 4))",
+        ),
+        (
+            "(funcall (lambda (a &optional b &rest r) (list a b r)) 1)",
+            "(1 nil nil)",
+        ),
+        ("(funcall (lambda (x) (setq x (+ x 1)) x) 1)", "2"),
+        ("(funcall 'list 1 2)", "(1 2)"),
+        ("(funcall #'+ 1 2)", "3"),
+        ("(let ((f 'funcall)) (funcall f #'list 1))", "(1)"),
+        ("(fset 'add1 (lambda (x) (+ x 1))) (add1 2)", "3"),
+        (
+            "(fset 'fact (lambda (n) (if (< n 2) 1 (* n (fact (- n 1)))))) (fact 10)",
+            "3628800",
+        ),
+        // A lambda that captures nothing is the same object every time;
+        // one that captures something is a new closure.
+        ("(fset 'g (lambda () (lambda () 1))) (eq (g) (g))", "t"),
+        (
+            "(fset 'h (lambda (x) (lambda () x))) (eq (h 1) (h 1))",
+            "nil",
+        ),
+    ]);
+}
+
+#[test]
+fn closures() {
+    check(&[
+        ("(let ((x 1)) (funcall (lambda () x)))", "1"),
+        // A counter: the variable outlives its `let`, each closure has
+        // its own.
+        (
+            "(fset 'make-counter (lambda () (let ((n 0)) (lambda () (setq n (+ n 1))))))
+             (let ((c (make-counter)) (d (make-counter)))
+               (funcall c) (funcall c)
+               (list (funcall c) (funcall d)))",
+            "(3 1)",
+        ),
+        // Two closures and the owner share one variable.
+        (
+            "(let ((x 0))
+               (let ((inc (lambda () (setq x (+ x 1)))) (get (lambda () x)))
+                 (funcall inc) (funcall inc) (setq x (+ x 10))
+                 (list (funcall get) x)))",
+            "(12 12)",
+        ),
+        // A variable nothing assigns is copied: the closure sees the
+        // binding it was made in.
+        (
+            "(let ((x 1)) (let ((f (lambda () x))) (let ((x 2)) (funcall f))))",
+            "1",
+        ),
+        // Passed on by a function that doesn't use it itself.
+        (
+            "(let ((x 5)) (funcall (funcall (lambda () (lambda () x)))))",
+            "5",
+        ),
+        (
+            "(let ((x 5)) (funcall (funcall (lambda () (lambda () (setq x 6))))) x)",
+            "6",
+        ),
+        // Parameters, boxed or not.
+        (
+            "(funcall (funcall (lambda (x) (lambda (y) (list x y))) 1) 2)",
+            "(1 2)",
+        ),
+        (
+            "(let ((f (funcall (lambda (x &rest r) (lambda () (setq x (cons x r)))) 1 2 3)))
+               (funcall f) (funcall f))",
+            "((1 2 3) 2 3)",
+        ),
+        // Each time round the loop, `let` binds a new variable.
+        (
+            "(let ((i 0) (fs nil))
+               (while (< i 3)
+                 (let ((j i)) (setq fs (cons (lambda () j) fs)))
+                 (setq i (+ i 1)))
+               (list (funcall (car fs)) (funcall (car (cdr fs)))))",
+            "(2 1)",
+        ),
+        (
+            "(let ((i 0) (fs nil))
+               (while (< i 3)
+                 (let ((j i)) (setq fs (cons (lambda () (setq j (* j 10))) fs)))
+                 (setq i (+ i 1)))
+               (list (funcall (car fs)) (funcall (car (cdr fs)))))",
+            "(20 10)",
+        ),
+        (
+            "(let ((f (let ((x (list 1 2))) (lambda () x)))) (garbage-collect) (funcall f))",
+            "(1 2)",
+        ),
+    ]);
+}
+
+#[test]
 fn functions_print() {
     let rt = Runtime::new();
     let car = rt
@@ -143,6 +254,7 @@ fn functions_print() {
         .unwrap()
         .function();
     assert_eq!(rt.prin1(car), "#<subr car>");
+    assert_eq!(eval(&rt, "(lambda (x) x)").unwrap(), "#<function>");
 }
 
 /// `(src, condition, message, line:col)`.
@@ -262,6 +374,80 @@ fn errors() {
             "(wrong-type-argument listp 1)",
             "Wrong type argument: listp, 1",
             "4:3",
+        ),
+        // Inside a closure, the closure's own position.
+        (
+            "(progn\n (funcall (lambda ()\n   (car 1))))",
+            "(wrong-type-argument listp 1)",
+            "Wrong type argument: listp, 1",
+            "3:4",
+        ),
+        // The callee checks, the caller's position.
+        (
+            "(progn\n (funcall (lambda (x) x)))",
+            "(wrong-number-of-arguments #<function> 0)",
+            "Wrong number of arguments: #<function>, 0",
+            "2:2",
+        ),
+        (
+            "((lambda (x &optional y) x) 1 2 3)",
+            "(wrong-number-of-arguments #<function> 3)",
+            "Wrong number of arguments: #<function>, 3",
+            "1:1",
+        ),
+        (
+            "(funcall)",
+            "(wrong-number-of-arguments #<subr funcall> 0)",
+            "Wrong number of arguments: #<subr funcall>, 0",
+            "1:1",
+        ),
+        (
+            "(funcall 1)",
+            "(invalid-function 1)",
+            "Invalid function: 1",
+            "1:1",
+        ),
+        (
+            "((foo) 1)",
+            "(invalid-function (foo))",
+            "Invalid function: (foo)",
+            "1:1",
+        ),
+        (
+            "(lambda)",
+            "(wrong-number-of-arguments lambda 0)",
+            "Wrong number of arguments: lambda, 0",
+            "1:1",
+        ),
+        (
+            "(lambda (x &rest) x)",
+            "(error \"Malformed arglist: (x &rest)\")",
+            "Malformed arglist: (x &rest)",
+            "1:1",
+        ),
+        (
+            "(lambda (&rest a b) x)",
+            "(error \"Malformed arglist: (&rest a b)\")",
+            "Malformed arglist: (&rest a b)",
+            "1:1",
+        ),
+        (
+            "(lambda (&optional a &optional b) x)",
+            "(error \"Malformed arglist: (&optional a &optional b)\")",
+            "Malformed arglist: (&optional a &optional b)",
+            "1:1",
+        ),
+        (
+            "(list\n (lambda (t) 1))",
+            "(setting-constant t)",
+            "Attempt to set a constant symbol: t",
+            "2:2",
+        ),
+        (
+            "(fset nil 'car)",
+            "(setting-constant nil)",
+            "Attempt to set a constant symbol: nil",
+            "1:1",
         ),
     ];
     each_runtime(|rt| {

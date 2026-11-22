@@ -22,10 +22,26 @@ pub(crate) fn define(cx: &Ctx) {
     cx.defun(">", 1, None, |cx, a| compare(cx, a, Ordering::is_gt));
     cx.defun("<=", 1, None, |cx, a| compare(cx, a, Ordering::is_le));
     cx.defun(">=", 1, None, |cx, a| compare(cx, a, Ordering::is_ge));
+    cx.defun("funcall", 1, None, |cx, a| cx.funcall(a[0], &a[1..]));
+    cx.defun("fset", 2, Some(2), fset);
     cx.defun("garbage-collect", 0, Some(0), |cx, _| {
         cx.heap.collect();
         Ok(Value::NIL)
     });
+}
+
+/// `(fset SYMBOL DEFINITION)`: set SYMBOL's function cell.
+fn fset(cx: &Ctx, a: &[Value]) -> Result<Value, Exit> {
+    let (symbol, definition) = (a[0], a[1]);
+    let Some(sym) = cx.heap.as_symbol(symbol) else {
+        return Err(cx.wrong_type(cx.syms.symbolp, symbol));
+    };
+    // Compiled calls don't look in `nil`'s or `t`'s function cell.
+    if symbol == Value::NIL || symbol == Value::T {
+        return Err(cx.signal_with(cx.syms.setting_constant, &[symbol]));
+    }
+    sym.set_function(definition);
+    Ok(definition)
 }
 
 fn boolean(b: bool) -> Value {

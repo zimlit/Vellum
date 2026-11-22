@@ -5,7 +5,7 @@
 //! `nil` is both the empty list and false. Vellum uses it for its config,
 //! but the crate knows nothing about vellum.
 //!
-//! So far (step 8, parts A and B1):
+//! So far (step 8, parts A, B1 and B2):
 //! - [`Value`]: the tagged word every Lisp value is (`value.rs`).
 //! - [`Heap`]: allocation and a precise, non-moving mark-sweep garbage
 //!   collector (`heap.rs`); object layouts in `object.rs`; interned
@@ -14,9 +14,9 @@
 //!   in Emacs Lisp's syntax.
 //! - [`Runtime`]: evaluation. Each top-level form is compiled to x86-64
 //!   machine code and run; there is no interpreter. `compile.rs` turns
-//!   forms into an expression tree, `jit.rs` turns that into machine code
-//!   with dynasm-rs, and `runtime.rs` has the calling convention, errors,
-//!   and the API. Primitives (Lisp functions in Rust) are in
+//!   forms into an expression tree (deciding how closures hold their
+//!   variables), `jit.rs` turns that into machine code with dynasm-rs,
+//!   and `runtime.rs` has the calling convention, errors, and the API. Primitives (Lisp functions in Rust) are in
 //!   `primitives.rs`. With the `disasm` feature, `CALAMUS_DISASM=1`
 //!   prints the generated code.
 //!

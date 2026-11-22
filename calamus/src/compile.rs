@@ -6,6 +6,19 @@
 //! Each top-level form becomes a function of no arguments, which the
 //! runtime calls once.
 //!
+//! # Closures
+//!
+//! A `lambda` inside the form is a nested [`Lambda`] in the tree. Every
+//! variable of the whole form gets an entry in one table ([`Var`]), which
+//! records which function binds it, whether a nested function uses it
+//! (*captured*) and whether anything assigns it (*mutated*). A function
+//! that uses an enclosing function's variable lists it in its
+//! [`Lambda::captures`], and so does every function in between, which
+//! must pass it on. The back end copies a captured variable into each
+//! closure, unless it's also mutated: then the variable lives in a box
+//! that the closures share. Both facts are only known once the whole
+//! form is compiled, which is why the tree comes first.
+//!
 //! The tree refers to parts of the form (constants, symbols), which stay
 //! alive because the caller keeps the form rooted while compiling.
 
@@ -14,6 +27,8 @@ use std::rc::Rc;
 
 use crate::heap::{Heap, Root, Type};
 use crate::jit;
+use crate::object::MANY;
+use crate::print::prin1;
 use crate::reader::Pos;
 use crate::runtime::{Ctx, Exit, Location};
 use crate::value::Value;
@@ -32,6 +47,9 @@ pub(crate) enum Special {
     Or,
     Cond,
     Prog1,
+    /// A macro in Emacs, `(function (lambda ...))`; special here until
+    /// there are macros.
+    Lambda,
 }
 
 /// The special forms, by their symbols.
@@ -49,14 +67,35 @@ pub(crate) fn special_forms(heap: &Heap) -> HashMap<Value, Special> {
         ("or", Special::Or),
         ("cond", Special::Cond),
         ("prog1", Special::Prog1),
+        ("lambda", Special::Lambda),
     ]
     .into_iter()
     .map(|(name, form)| (heap.intern(name), form))
     .collect()
 }
 
-/// A lexical variable, by its index in [`Lambda::vars`].
+/// A lexical variable, by its index in the table of [`Var`]s.
 pub(crate) type VarId = usize;
+
+/// A lexical variable.
+pub(crate) struct Var {
+    /// How deeply the function that binds it is nested (0: the top-level
+    /// form).
+    owner: usize,
+    /// Used by a function nested in its owner.
+    captured: bool,
+    /// Assigned with `setq` somewhere.
+    mutated: bool,
+}
+
+impl Var {
+    /// Whether it lives in a box. A captured variable that's assigned
+    /// can't be copied into closures: its owner and every closure must
+    /// see the same value.
+    pub(crate) fn boxed(&self) -> bool {
+        self.captured && self.mutated
+    }
+}
 
 /// A source location, by its index in [`Lambda::locations`].
 pub(crate) type LocId = u32;
@@ -85,19 +124,36 @@ pub(crate) enum Expr {
     /// evaluate the body. (`let` and `let*` differ only in scope, which
     /// is settled by now.)
     Let(Vec<(VarId, Expr)>, Vec<Expr>),
-    /// Call the function in `function`'s function cell.
     Call {
-        function: Value,
+        function: Callee,
         args: Vec<Expr>,
         loc: LocId,
     },
+    /// A closure over the current values of the variables it captures.
+    Closure(Box<Lambda>),
+}
+
+/// What a call calls.
+pub(crate) enum Callee {
+    /// The function in a symbol's function cell.
+    Named(Value),
+    /// An expression's value: `(funcall F ...)`, `((lambda ...) ...)`.
+    Computed(Box<Expr>),
 }
 
 /// A function to compile.
 pub(crate) struct Lambda {
-    /// How many lexical variables it binds.
-    pub(crate) vars: usize,
-    pub(crate) body: Expr,
+    /// The required, then the `&optional` parameters.
+    pub(crate) params: Vec<VarId>,
+    /// The `&rest` parameter.
+    pub(crate) rest: Option<VarId>,
+    pub(crate) min_args: u32,
+    /// [`MANY`] with `&rest`.
+    pub(crate) max_args: u32,
+    /// Enclosing functions' variables it uses, in the order of the
+    /// closure's captured values.
+    pub(crate) captures: Vec<VarId>,
+    pub(crate) body: Vec<Expr>,
     /// The position of each `LocId`, if known.
     pub(crate) locations: Vec<Option<Pos>>,
     pub(crate) file: Option<Rc<str>>,
@@ -117,17 +173,22 @@ pub(crate) fn compile<'c>(
         file: file.clone(),
         pos: positions(form),
         scope: Vec::new(),
-        vars: 0,
-        locations: Vec::new(),
+        vars: Vec::new(),
+        functions: vec![Function::default()],
     };
     let body = c.expr(form)?;
+    let top = c.functions.pop().unwrap();
     let lambda = Lambda {
-        vars: c.vars,
-        body,
-        locations: c.locations,
+        params: Vec::new(),
+        rest: None,
+        min_args: 0,
+        max_args: 0,
+        captures: top.captures,
+        body: vec![body],
+        locations: top.locations,
         file,
     };
-    Ok(jit::assemble(cx, &lambda))
+    Ok(jit::assemble(cx, &c.vars, &lambda))
 }
 
 struct Compiler<'a> {
@@ -138,8 +199,16 @@ struct Compiler<'a> {
     pos: Option<Pos>,
     /// The lexical variables in scope, innermost last.
     scope: Vec<(Value, VarId)>,
-    /// Variables bound so far.
-    vars: usize,
+    /// Every variable bound so far.
+    vars: Vec<Var>,
+    /// The functions being compiled, the top-level form first.
+    functions: Vec<Function>,
+}
+
+/// What the compiler gathers about a function while compiling its body.
+#[derive(Default)]
+struct Function {
+    captures: Vec<VarId>,
     locations: Vec<Option<Pos>>,
 }
 
@@ -163,7 +232,7 @@ impl Compiler<'_> {
     }
 
     fn variable(&mut self, symbol: Value) -> Expr {
-        if let Some(&(_, id)) = self.scope.iter().rev().find(|&&(name, _)| name == symbol) {
+        if let Some(id) = self.lexical(symbol) {
             return Expr::Local(id);
         }
         // nil, t and keywords are constants whose value is themselves.
@@ -177,6 +246,35 @@ impl Compiler<'_> {
         }
     }
 
+    /// The lexical variable `symbol` names here, if any. One bound by an
+    /// enclosing function is captured by each function from there to
+    /// here.
+    fn lexical(&mut self, symbol: Value) -> Option<VarId> {
+        let &(_, id) = self.scope.iter().rev().find(|&&(name, _)| name == symbol)?;
+        let owner = self.vars[id].owner;
+        if owner + 1 < self.functions.len() {
+            self.vars[id].captured = true;
+            for f in &mut self.functions[owner + 1..] {
+                if !f.captures.contains(&id) {
+                    f.captures.push(id);
+                }
+            }
+        }
+        Some(id)
+    }
+
+    /// A new variable named `name`, in scope from now on.
+    fn bind(&mut self, name: Value) -> Result<VarId, Exit> {
+        self.check_bindable(name)?;
+        let id = self.vars.len();
+        self.vars.push(Var {
+            owner: self.functions.len() - 1,
+            captured: false,
+            mutated: false,
+        });
+        Ok(id)
+    }
+
     fn list(&mut self, form: Value) -> Result<Expr, Exit> {
         let heap = &self.cx.heap;
         let head = heap.as_cons(form).unwrap().car();
@@ -184,19 +282,35 @@ impl Compiler<'_> {
         if let Some(&special) = self.cx.special_forms.get(&head) {
             return self.special(special, head, &args);
         }
-        if heap.as_symbol(head).is_none() {
-            return Err(self.fail(self.cx.syms.invalid_function, &[head]));
+        if head == self.cx.syms.funcall && !args.is_empty() {
+            // Open-coded, as Emacs's byte compiler does: a direct call,
+            // not one through the `funcall` primitive.
+            let function = self.expr(args[0])?;
+            return self.call(Callee::Computed(Box::new(function)), &args[1..]);
         }
+        if heap.as_symbol(head).is_some() {
+            return self.call(Callee::Named(head), &args);
+        }
+        if self.is_lambda(head) {
+            let function = self.expr(head)?;
+            return self.call(Callee::Computed(Box::new(function)), &args);
+        }
+        Err(self.fail(self.cx.syms.invalid_function, &[head]))
+    }
+
+    fn call(&mut self, function: Callee, args: &[Value]) -> Result<Expr, Exit> {
         let loc = self.loc();
-        let args = args
-            .iter()
-            .map(|&arg| self.expr(arg))
-            .collect::<Result<_, _>>()?;
         Ok(Expr::Call {
-            function: head,
-            args,
+            function,
+            args: self.exprs(args)?,
             loc,
         })
+    }
+
+    /// Whether `form` is `(lambda ...)`.
+    fn is_lambda(&self, form: Value) -> bool {
+        let cons = self.cx.heap.as_cons(form);
+        cons.is_some_and(|c| c.car() == self.cx.syms.lambda)
     }
 
     fn special(&mut self, special: Special, name: Value, args: &[Value]) -> Result<Expr, Exit> {
@@ -204,7 +318,9 @@ impl Compiler<'_> {
         let (min, max) = match special {
             Special::Quote | Special::Function => (1, Some(1)),
             Special::If => (2, None),
-            Special::Let | Special::LetStar | Special::While | Special::Prog1 => (1, None),
+            Special::Let | Special::LetStar | Special::While | Special::Prog1 | Special::Lambda => {
+                (1, None)
+            }
             _ => (0, None),
         };
         if n < min || max.is_some_and(|max| n > max) {
@@ -212,12 +328,10 @@ impl Compiler<'_> {
         }
         Ok(match special {
             Special::Quote => Expr::Const(args[0]),
-            Special::Function => {
-                if self.cx.heap.as_symbol(args[0]).is_none() {
-                    return Err(self.fail_message("Closures aren't supported yet"));
-                }
-                Expr::Const(args[0])
-            }
+            // `#'(lambda ...)` is a closure; anything else is quoted.
+            Special::Function if self.is_lambda(args[0]) => self.expr(args[0])?,
+            Special::Function => Expr::Const(args[0]),
+            Special::Lambda => self.lambda(args)?,
             Special::If => Expr::If(
                 Box::new(self.expr(args[0])?),
                 Box::new(self.expr(args[1])?),
@@ -260,9 +374,7 @@ impl Compiler<'_> {
             } else {
                 (binding, Expr::Const(Value::NIL))
             };
-            self.check_bindable(name)?;
-            let id = self.vars;
-            self.vars += 1;
+            let id = self.bind(name)?;
             if sequential {
                 self.scope.push((name, id));
             } else {
@@ -274,6 +386,77 @@ impl Compiler<'_> {
         let body = self.exprs(&args[1..]);
         self.scope.truncate(outer);
         Ok(Expr::Let(bindings, body?))
+    }
+
+    /// `(lambda ARGS BODY...)`: a closure.
+    fn lambda(&mut self, args: &[Value]) -> Result<Expr, Exit> {
+        let outer = self.scope.len();
+        self.functions.push(Function::default());
+        let parts = self
+            .arglist(args[0])
+            .and_then(|(params, rest, min)| Ok((params, rest, min, self.exprs(&args[1..])?)));
+        self.scope.truncate(outer);
+        let function = self.functions.pop().unwrap();
+        let (params, rest, min_args, body) = parts?;
+        let max_args = if rest.is_some() {
+            MANY
+        } else {
+            params.len() as u32
+        };
+        Ok(Expr::Closure(Box::new(Lambda {
+            params,
+            rest,
+            min_args,
+            max_args,
+            captures: function.captures,
+            body,
+            locations: function.locations,
+            file: self.file.clone(),
+        })))
+    }
+
+    /// Bind the parameters in `list`, `(A B &optional C &rest D)`: the
+    /// required and optional ones, the rest one, how many are required.
+    fn arglist(&mut self, list: Value) -> Result<(Vec<VarId>, Option<VarId>, u32), Exit> {
+        let (optional, rest) = (self.cx.syms.and_optional, self.cx.syms.and_rest);
+        let names = self.elements(list)?;
+        let mut params = Vec::new();
+        let mut rest_param = None;
+        let mut required = None;
+        let mut names = names.into_iter();
+        while let Some(name) = names.next() {
+            if name == rest {
+                // One name, and nothing after it.
+                match (names.next(), names.next()) {
+                    (Some(name), None) if name != optional && name != rest => {
+                        rest_param = Some(self.param(name)?);
+                    }
+                    _ => return Err(self.malformed_arglist(list)),
+                }
+            } else if name == optional {
+                if required.is_some() {
+                    return Err(self.malformed_arglist(list));
+                }
+                required = Some(params.len());
+            } else {
+                params.push(self.param(name)?);
+            }
+        }
+        let min = required.unwrap_or(params.len()) as u32;
+        Ok((params, rest_param, min))
+    }
+
+    fn param(&mut self, name: Value) -> Result<VarId, Exit> {
+        let id = self.bind(name)?;
+        self.scope.push((name, id));
+        Ok(id)
+    }
+
+    fn malformed_arglist(&self, list: Value) -> Exit {
+        self.fail_message(&format!(
+            "Malformed arglist: {}",
+            prin1(&self.cx.heap, list)
+        ))
     }
 
     /// Whether `name` can be bound as a lexical variable.
@@ -309,7 +492,10 @@ impl Compiler<'_> {
             }
             let value = Box::new(self.expr(value)?);
             sets.push(match self.variable(var) {
-                Expr::Local(id) => Expr::SetLocal(id, value),
+                Expr::Local(id) => {
+                    self.vars[id].mutated = true;
+                    Expr::SetLocal(id, value)
+                }
                 // A constant comes back as `Const`; setting one is an
                 // error at run time, as in Emacs.
                 _ => Expr::SetGlobal {
@@ -368,10 +554,11 @@ impl Compiler<'_> {
 
     /// A location for the code being compiled now.
     fn loc(&mut self) -> LocId {
-        if self.locations.last() != Some(&self.pos) {
-            self.locations.push(self.pos);
+        let locations = &mut self.functions.last_mut().unwrap().locations;
+        if locations.last() != Some(&self.pos) {
+            locations.push(self.pos);
         }
-        (self.locations.len() - 1) as LocId
+        (locations.len() - 1) as LocId
     }
 
     /// Signal `symbol` with `data` at the current form.
