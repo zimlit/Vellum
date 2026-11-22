@@ -6,3 +6,10 @@ license = "MIT OR Apache-2.0"
 description = "An Emacs-Lisp-like language, JIT-compiled to x86-64"
 
 [dependencies]
+dynasm = "5.1"
+dynasmrt = "5.1"
+iced-x86 = { version = "1.22", optional = true, default-features = false, features = ["std", "decoder", "intel"] }
+
+[features]
+# CALAMUS_DISASM=1 prints the machine code the JIT makes.
+disasm = ["dep:iced-x86"]

@@ -5,7 +5,7 @@
 //! | Low bits | Value                                                    |
 //! |----------|----------------------------------------------------------|
 //! | `...1`   | fixnum: a 63-bit integer `n`, stored as `n << 1 \| 1`    |
-//! | `.000`   | constant: `nil` is 0, `t` is 8; 16 marks a void variable |
+//! | `.000`   | constant: `nil` is 0, `t` is 8; 16 marks a void variable, 24 a non-local exit |
 //! | `.010`   | cons: its address plus 2                                 |
 //! | `.100`   | symbol: its address plus 4                               |
 //! | `.110`   | another object (string, vector, float): address plus 6; its header says which |
@@ -44,11 +44,23 @@ pub(crate) enum Tag {
     Object,
 }
 
+impl Tag {
+    /// The low bits of each pointer tag (what JIT code subtracts to reach
+    /// a field).
+    pub(crate) const CONS_BITS: i32 = 2;
+    pub(crate) const SYMBOL_BITS: i32 = 4;
+    pub(crate) const OBJECT_BITS: i32 = 6;
+}
+
 impl Value {
     pub const NIL: Value = Value(0);
     pub const T: Value = Value(8);
     /// The value cell of a void variable. Lisp never sees it.
     pub(crate) const UNBOUND: Value = Value(16);
+    /// What a function returns instead of a value when it signals an
+    /// error or throws (the details are in the runtime). Lisp never sees
+    /// it either.
+    pub(crate) const EXIT: Value = Value(24);
 
     /// `n` as a fixnum, if it's in range.
     pub fn fixnum(n: i64) -> Option<Value> {
@@ -66,7 +78,7 @@ impl Value {
     }
 
     /// The raw word, as the JIT will see it.
-    pub fn bits(self) -> u64 {
+    pub const fn bits(self) -> u64 {
         self.0
     }
 
@@ -85,13 +97,13 @@ impl Value {
     /// A heap object's address with its tag (Cons, Symbol or Object).
     pub(crate) fn from_ptr(ptr: *mut u8, tag: Tag) -> Value {
         let bits = match tag {
-            Tag::Cons => 2,
-            Tag::Symbol => 4,
-            Tag::Object => 6,
+            Tag::Cons => Tag::CONS_BITS,
+            Tag::Symbol => Tag::SYMBOL_BITS,
+            Tag::Object => Tag::OBJECT_BITS,
             Tag::Fixnum | Tag::Immediate => unreachable!("not a pointer tag"),
         };
         debug_assert_eq!(ptr as u64 & 15, 0, "heap objects are 16-byte aligned");
-        Value(ptr as u64 | bits)
+        Value(ptr as u64 | bits as u64)
     }
 
     /// The address of a heap object (meaningless for other values).
@@ -107,6 +119,7 @@ impl fmt::Debug for Value {
             _ if *self == Value::NIL => f.write_str("Value(nil)"),
             _ if *self == Value::T => f.write_str("Value(t)"),
             _ if *self == Value::UNBOUND => f.write_str("Value(unbound)"),
+            _ if *self == Value::EXIT => f.write_str("Value(exit)"),
             tag => write!(f, "Value({tag:?} {:#x})", self.0),
         }
     }

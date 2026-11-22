@@ -5,13 +5,20 @@
 //! `nil` is both the empty list and false. Vellum uses it for its config,
 //! but the crate knows nothing about vellum.
 //!
-//! So far (step 8, part A): the data and the memory they live in.
+//! So far (step 8, parts A and B1):
 //! - [`Value`]: the tagged word every Lisp value is (`value.rs`).
 //! - [`Heap`]: allocation and a precise, non-moving mark-sweep garbage
 //!   collector (`heap.rs`); object layouts in `object.rs`; interned
-//!   symbols in `symbol.rs`.
+//!   symbols in `symbol.rs`; the Lisp stack in `stack.rs`.
 //! - [`Reader`] and [`prin1`] / [`princ`]: source text to data and back,
 //!   in Emacs Lisp's syntax.
+//! - [`Runtime`]: evaluation. Each top-level form is compiled to x86-64
+//!   machine code and run; there is no interpreter. `compile.rs` turns
+//!   forms into an expression tree, `jit.rs` turns that into machine code
+//!   with dynasm-rs, and `runtime.rs` has the calling convention, errors,
+//!   and the API. Primitives (Lisp functions in Rust) are in
+//!   `primitives.rs`. With the `disasm` feature, `CALAMUS_DISASM=1`
+//!   prints the generated code.
 //!
 //! # Values and the garbage collector
 //!
@@ -30,10 +37,17 @@
 //! JIT-compiled code (part B) follows the same rule by keeping every live
 //! value in a slot of a runtime-owned stack across calls.
 
+mod compile;
+#[cfg(feature = "disasm")]
+mod disasm;
 mod heap;
+mod jit;
 mod object;
+mod primitives;
 mod print;
 mod reader;
+mod runtime;
+mod stack;
 mod symbol;
 mod value;
 
@@ -41,4 +55,5 @@ pub use heap::{Heap, Root, Stats, Type};
 pub use object::{Cons, Symbol};
 pub use print::{prin1, princ};
 pub use reader::{Pos, ReadError, Reader};
+pub use runtime::{Ctx, Error, Exit, Location, Primitive, Runtime};
 pub use value::{MOST_NEGATIVE_FIXNUM, MOST_POSITIVE_FIXNUM, Value};

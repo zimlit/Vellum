@@ -82,6 +82,8 @@ pub struct Reader<'h, 's> {
     line: u32,
     col: u32,
     positions: HashMap<Value, Pos>,
+    /// Where the form `read` last returned starts.
+    start: Pos,
 }
 
 impl<'h, 's> Reader<'h, 's> {
@@ -93,6 +95,7 @@ impl<'h, 's> Reader<'h, 's> {
             line: 1,
             col: 1,
             positions: HashMap::new(),
+            start: Pos { line: 1, col: 1 },
         }
     }
 
@@ -102,12 +105,19 @@ impl<'h, 's> Reader<'h, 's> {
         if self.peek().is_none() {
             return Ok(None);
         }
+        self.start = self.pos();
         self.form(0).map(Some)
     }
 
     /// Where the list `form` was read.
     pub fn position(&self, form: Value) -> Option<Pos> {
         self.positions.get(&form).copied()
+    }
+
+    /// Where the form [`Reader::read`] last returned starts (lists have
+    /// [`Reader::position`]; this is for atoms).
+    pub fn start(&self) -> Pos {
+        self.start
     }
 
     /// Where the next character is.

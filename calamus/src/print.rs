@@ -16,6 +16,8 @@
 //!   loops back into its middle ends `. #N`, N counting elements. Neither
 //!   reads back.
 //! - Nesting deeper than [`MAX_DEPTH`] prints as `...`.
+//! - Functions print as `#<subr car>` or `#<function foo>`, which don't
+//!   read back.
 
 use std::fmt::Write;
 
@@ -68,7 +70,27 @@ impl<'h> Printer<'h> {
             Type::String => self.string(v),
             Type::Cons => self.list(v),
             Type::Vector => self.vector(v),
+            Type::Function => self.function(v),
+            Type::Code => self.out.push_str("#<code>"),
         }
+    }
+
+    /// `#<subr car>` for a primitive, `#<function foo>` for compiled code
+    /// (no name if it has none). Neither reads back.
+    fn function(&mut self, v: Value) {
+        let (f, _) = self.heap.as_function(v).unwrap();
+        let kind = if f.primitive.is_some() {
+            "subr"
+        } else {
+            "function"
+        };
+        write!(self.out, "#<{kind}").unwrap();
+        let name = f.name.get();
+        if !name.is_nil() {
+            self.out.push(' ');
+            self.symbol(name);
+        }
+        self.out.push('>');
     }
 
     fn symbol(&mut self, v: Value) {

@@ -17,8 +17,11 @@
 //! Collections happen only inside allocation: when the bytes allocated
 //! since the last one pass a threshold (twice the live size, at least
 //! 1 MiB), or at every allocation in stress mode. The roots are the
-//! interned symbols, [`Root`] handles, and the values an allocation is
-//! building its object from.
+//! interned symbols, [`Root`] handles, the Lisp stack (`stack.rs`), and
+//! the values an allocation is building its object from.
+//!
+//! Code objects own machine code outside the heap. The heap keeps a list
+//! of them, and after marking frees the machine code of those that died.
 //!
 //! In debug builds freed cells are filled with an invalid value, so using
 //! a dangling [`Value`] panics instead of reading garbage. That catches it
@@ -31,7 +34,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ptr::{self, NonNull};
 
-use crate::object::{self, Cons, HEADER_BYTES, ObjType, Symbol};
+use crate::jit::CodeBlock;
+use crate::object::{self, CODE_FIELDS, Cons, Function, HEADER_BYTES, ObjType, Symbol};
+use crate::stack::Stack;
 use crate::value::{Tag, Value};
 
 const BLOCK: usize = 1 << 16;
@@ -81,6 +86,9 @@ pub enum Type {
     Cons,
     String,
     Vector,
+    Function,
+    /// Machine code; only functions refer to it.
+    Code,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,6 +110,9 @@ pub struct Heap {
     stress: Cell<bool>,
     stats: Cell<Stats>,
     roots: RefCell<Roots>,
+    pub(crate) stack: Stack,
+    /// Every code object, live or not yet found dead.
+    pub(crate) codes: RefCell<Vec<Value>>,
     pub(crate) obarray: RefCell<HashMap<Box<str>, Value>>,
     /// The symbol objects behind the immediates `nil` and `t`.
     pub(crate) nil_symbol: Cell<Value>,
@@ -124,6 +135,8 @@ impl Heap {
             stress: Cell::new(std::env::var_os("CALAMUS_GC_STRESS").is_some_and(|v| v != "0")),
             stats: Cell::default(),
             roots: RefCell::default(),
+            stack: Stack::new(),
+            codes: RefCell::default(),
             obarray: RefCell::default(),
             nil_symbol: Cell::new(Value::NIL),
             t_symbol: Cell::new(Value::NIL),
@@ -210,6 +223,37 @@ impl Heap {
         Value::from_ptr(p, Tag::Symbol)
     }
 
+    /// A function object: `f`'s fields, then `captured`.
+    pub(crate) fn function(&self, f: Function, captured: &[Value]) -> Value {
+        let len = captured.len();
+        let payload = size_of::<Function>() - HEADER_BYTES + 8 * len;
+        let fields = [f.code, f.name.get()];
+        let p = self.alloc_object(ObjType::Function, len, payload, &[&fields, captured]);
+        // SAFETY: the cell has room for the fields and the captured values.
+        unsafe {
+            (p as *mut Function).write(f);
+            let rest = p.add(size_of::<Function>()) as *mut Value;
+            ptr::copy_nonoverlapping(captured.as_ptr(), rest, len);
+        }
+        Value::from_ptr(p, Tag::Object)
+    }
+
+    /// A code object owning `block`, keeping `constants` alive for it.
+    pub(crate) fn code(&self, block: Box<CodeBlock>, constants: &[Value]) -> Value {
+        let len = constants.len();
+        let payload = CODE_FIELDS + 8 * len;
+        let p = self.alloc_object(ObjType::Code, len, payload, &[constants]);
+        // SAFETY: the cell has room for the pointer and the constants.
+        unsafe {
+            (p.add(HEADER_BYTES) as *mut *mut CodeBlock).write(Box::into_raw(block));
+            let rest = p.add(HEADER_BYTES + CODE_FIELDS) as *mut Value;
+            ptr::copy_nonoverlapping(constants.as_ptr(), rest, len);
+        }
+        let code = Value::from_ptr(p, Tag::Object);
+        self.codes.borrow_mut().push(code);
+        code
+    }
+
     fn cons_protecting(&self, car: Value, cdr: Value, extra: &[Value]) -> Value {
         let p = self.alloc(CONS, &[&[car, cdr], extra]);
         // SAFETY: a fresh cell of the cons class.
@@ -234,6 +278,8 @@ impl Heap {
                 ObjType::String => Type::String,
                 ObjType::Vector => Type::Vector,
                 ObjType::Float => Type::Float,
+                ObjType::Function => Type::Function,
+                ObjType::Code => Type::Code,
             },
         }
     }
@@ -275,6 +321,22 @@ impl Heap {
         (self.object_type(v) == Some(ObjType::Float)).then(|| unsafe { object::float_at(v.ptr()) })
     }
 
+    /// A function's fields and captured values.
+    pub(crate) fn as_function(&self, v: Value) -> Option<(&Function, &[Value])> {
+        // SAFETY: checked to be a function.
+        (self.object_type(v) == Some(ObjType::Function))
+            .then(|| unsafe { object::function_at(v.ptr()) })
+    }
+
+    /// A code object's machine code and constants.
+    pub(crate) fn as_code(&self, v: Value) -> Option<(&CodeBlock, &[Value])> {
+        // SAFETY: checked to be a code object, which owns its block.
+        (self.object_type(v) == Some(ObjType::Code)).then(|| unsafe {
+            let (block, constants) = object::code_at(v.ptr());
+            (&*block, constants)
+        })
+    }
+
     fn object_type(&self, v: Value) -> Option<ObjType> {
         // SAFETY: as in `type_of`.
         (v.tag() == Tag::Object).then(|| unsafe { object::header_type(v.ptr()) })
@@ -296,6 +358,23 @@ impl Heap {
             }
         };
         Root { heap: self, slot }
+    }
+
+    /// A root slot that lasts as long as the heap, for the runtime's own
+    /// state. Read and write it with [`Heap::slot`] and [`Heap::set_slot`].
+    pub(crate) fn permanent_root(&self, v: Value) -> usize {
+        let root = self.root(v);
+        let slot = root.slot;
+        std::mem::forget(root);
+        slot
+    }
+
+    pub(crate) fn slot(&self, slot: usize) -> Value {
+        self.roots.borrow().slots[slot]
+    }
+
+    pub(crate) fn set_slot(&self, slot: usize, v: Value) {
+        self.roots.borrow_mut().slots[slot] = v;
     }
 
     // ---- Allocation ----
@@ -405,6 +484,9 @@ impl Heap {
         for &v in &self.roots.borrow().slots {
             marker.mark(v);
         }
+        for &v in self.stack.live() {
+            marker.mark(v);
+        }
         for &v in self.obarray.borrow().values() {
             marker.mark(v);
         }
@@ -412,6 +494,15 @@ impl Heap {
         marker.mark(self.t_symbol.get());
         marker.trace();
 
+        self.codes.borrow_mut().retain(|&code| {
+            if is_marked(code) {
+                return true;
+            }
+            // SAFETY: the code object is dead, so nothing can run its
+            // machine code any more; it's dropped once.
+            unsafe { drop(Box::from_raw(object::code_at(code.ptr()).0)) };
+            false
+        });
         let live = self.sweep();
         let mut stats = self.stats.get();
         stats.collections += 1;
@@ -498,6 +589,10 @@ impl Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        for &code in self.codes.get_mut().iter() {
+            // SAFETY: as in `collect_with`: nothing runs any more.
+            unsafe { drop(Box::from_raw(object::code_at(code.ptr()).0)) };
+        }
         for &block in self.blocks.get_mut().iter() {
             // SAFETY: the heap is going away, and every value with it.
             unsafe { release(block) };
@@ -527,6 +622,14 @@ fn locate(p: *const u8) -> (*const Block, usize) {
         (addr & !(BLOCK - 1)) as *const Block,
         (addr & (BLOCK - 1)) / GRANULE,
     )
+}
+
+/// Whether the object `v` points to is marked.
+fn is_marked(v: Value) -> bool {
+    let (block, granule) = locate(v.ptr());
+    // SAFETY: a pointer value points into one of our blocks.
+    let word = unsafe { &(*block).marks[granule / 64] };
+    word.get() & 1 << (granule % 64) != 0
 }
 
 /// Read and clear the mark of the cell at `offset` in `b`.
@@ -599,13 +702,27 @@ impl Marker {
                             self.mark(child);
                         }
                     }
-                    _ => {
-                        if object::header_type(v.ptr()) == ObjType::Vector {
+                    _ => match object::header_type(v.ptr()) {
+                        ObjType::Vector => {
                             for element in object::vector_at(v.ptr()) {
                                 self.mark(element.get());
                             }
                         }
-                    }
+                        ObjType::Function => {
+                            let (f, captured) = object::function_at(v.ptr());
+                            self.mark(f.code);
+                            self.mark(f.name.get());
+                            for &c in captured {
+                                self.mark(c);
+                            }
+                        }
+                        ObjType::Code => {
+                            for &c in object::code_at(v.ptr()).1 {
+                                self.mark(c);
+                            }
+                        }
+                        ObjType::String | ObjType::Float => {}
+                    },
                 }
             }
         }
