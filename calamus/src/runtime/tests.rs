@@ -97,6 +97,123 @@ fn variables() {
 }
 
 #[test]
+fn dynamic_binding() {
+    check(&[
+        // A plain global: `let` makes a lexical variable, which the
+        // function doesn't see.
+        (
+            "(setq lex 1) (fset 'get-lex (lambda () lex)) (let ((lex 2)) (get-lex))",
+            "1",
+        ),
+        ("(special-variable-p 'lex)", "nil"),
+        // A dynamic one: the function sees the binding until the `let`
+        // ends.
+        (
+            "(defvar dyn 1) (fset 'get-dyn (lambda () dyn)) (list (let ((dyn 2)) (get-dyn)) dyn)",
+            "(2 1)",
+        ),
+        ("(special-variable-p 'dyn)", "t"),
+        ("(let ((dyn 2)) (let ((dyn 3)) (get-dyn)))", "3"),
+        ("(let ((dyn 2)) (let ((dyn 3))) (get-dyn))", "2"),
+        ("(list (let ((dyn 2)) (setq dyn 3) (get-dyn)) dyn)", "(3 1)"),
+        ("(list (let ((dyn 2)) (set 'dyn 4) (get-dyn)) dyn)", "(4 1)"),
+        // A closure doesn't capture it: it sees whatever binding is
+        // current when it runs.
+        ("(let ((dyn 2)) (funcall (lambda () dyn)))", "2"),
+        ("(funcall (let ((dyn 2)) (lambda () dyn)))", "1"),
+        // `let` computes every value before binding; `let*` binds each
+        // as it goes.
+        ("(let ((dyn 10) (y dyn)) (list (get-dyn) y))", "(10 1)"),
+        ("(let* ((dyn 10) (y (get-dyn))) (list dyn y))", "(10 10)"),
+        (
+            "(let* ((a 1) (dyn (+ a 1)) (b (get-dyn)) (c b)) (list a dyn b c))",
+            "(1 2 2 2)",
+        ),
+        // Parameters.
+        (
+            "(fset 'with-dyn (lambda (dyn) (get-dyn))) (list (with-dyn 7) dyn)",
+            "(7 1)",
+        ),
+        (
+            "(funcall (lambda (a &optional dyn) (list a (get-dyn))) 1)",
+            "(1 nil)",
+        ),
+        ("(funcall (lambda (&rest dyn) (get-dyn)) 1 2)", "(1 2)"),
+        // `defvar` sets only a void variable, and doesn't evaluate the
+        // value otherwise; `defconst` always sets it.
+        ("(defvar dyn (car 1))", "dyn"),
+        ("dyn", "1"),
+        ("(defvar dv-new (+ 1 2)) dv-new", "3"),
+        ("(defvar dv-none)", "dv-none"),
+        (
+            "(list (boundp 'dv-none) (special-variable-p 'dv-none))",
+            "(nil t)",
+        ),
+        (
+            "(list (let ((dv-none 1)) (symbol-value 'dv-none)) (boundp 'dv-none))",
+            "(1 nil)",
+        ),
+        ("(defconst dc 1) (defconst dc 2) dc", "2"),
+        ("(setq dc 3) (list dc (special-variable-p 'dc))", "(3 t)"),
+        // Declared earlier in the same top-level form.
+        (
+            "(progn (defvar dv-later 1) (fset 'get-later (lambda () dv-later)) \
+             (let ((dv-later 2)) (get-later)))",
+            "2",
+        ),
+        // `condition-case`'s variable.
+        (
+            "(defvar dv-err 'outer) (fset 'get-err (lambda () dv-err)) \
+             (list (condition-case dv-err (car 1) (error (get-err))) dv-err)",
+            "((wrong-type-argument listp 1) outer)",
+        ),
+        ("(condition-case dv-err 5 (:success (get-err)))", "5"),
+    ]);
+}
+
+#[test]
+fn dynamic_binding_unwinds() {
+    check(&[
+        ("(defvar dyn 1) (fset 'get-dyn (lambda () dyn)) nil", "nil"),
+        // Undone before the handler runs, as in Emacs.
+        (
+            "(list (condition-case nil (let ((dyn 2)) (car 1)) (error (get-dyn))) dyn)",
+            "(1 1)",
+        ),
+        (
+            "(list (catch 'tag (let ((dyn 2)) (throw 'tag (get-dyn)))) dyn)",
+            "(2 1)",
+        ),
+        // Through frames: the error is in a function called inside.
+        (
+            "(fset 'fail (lambda (dyn) (car dyn))) \
+             (list (condition-case nil (fail 'x) (error (get-dyn))) dyn)",
+            "(1 1)",
+        ),
+        // A cleanup inside the `let` still sees the binding.
+        (
+            "(setq seen nil) (catch 'tag (let ((dyn 2)) (unwind-protect (throw 'tag 0) \
+             (setq seen (get-dyn))))) (list seen dyn)",
+            "(2 1)",
+        ),
+        (
+            "(let* ((dyn 2) (x (condition-case nil (car 1) (error (get-dyn))))) x)",
+            "2",
+        ),
+        // The outer value lives only in the frame meanwhile.
+        (
+            "(defvar dv-list (list 'a)) (let ((dv-list 1)) (garbage-collect) (list dv-list))",
+            "(1)",
+        ),
+        ("dv-list", "(a)"),
+        (
+            "(let ((dyn (list 1 2))) (garbage-collect) (get-dyn))",
+            "(1 2)",
+        ),
+    ]);
+}
+
+#[test]
 fn loops() {
     check(&[
         ("(while nil)", "nil"),
@@ -648,6 +765,10 @@ fn interrupts() {
     // ...`error` doesn't.
     let src = "(condition-case nil (while t (interrupt-me)) (error 'swallowed))";
     assert_eq!(eval(&rt, src).unwrap_err().condition, "(quit)");
+    // A dynamic binding is undone on the way out.
+    let src = "(defvar depth 0) (let ((depth 1)) (while t (interrupt-me)))";
+    assert_eq!(eval(&rt, src).unwrap_err().condition, "(quit)");
+    assert_eq!(eval(&rt, "depth").unwrap(), "0");
 
     // From another thread, stopping a loop that would never end; cleanups
     // run on the way out.
@@ -864,6 +985,54 @@ fn errors() {
             "(fset nil 'car)",
             "(setting-constant nil)",
             "Attempt to set a constant symbol: nil",
+            "1:1",
+        ),
+        (
+            "(defvar)",
+            "(wrong-number-of-arguments defvar 0)",
+            "Wrong number of arguments: defvar, 0",
+            "1:1",
+        ),
+        (
+            "(defconst c)",
+            "(wrong-number-of-arguments defconst 1)",
+            "Wrong number of arguments: defconst, 1",
+            "1:1",
+        ),
+        (
+            "(defvar 1 2)",
+            "(wrong-type-argument symbolp 1)",
+            "Wrong type argument: symbolp, 1",
+            "1:1",
+        ),
+        (
+            "(defvar :k 2)",
+            "(setting-constant :k)",
+            "Attempt to set a constant symbol: :k",
+            "1:1",
+        ),
+        (
+            "(defvar v (car 1))",
+            "(wrong-type-argument listp 1)",
+            "Wrong type argument: listp, 1",
+            "1:11",
+        ),
+        (
+            "(symbol-value 'void-thing)",
+            "(void-variable void-thing)",
+            "Symbol's value as variable is void: void-thing",
+            "1:1",
+        ),
+        (
+            "(set t 1)",
+            "(setting-constant t)",
+            "Attempt to set a constant symbol: t",
+            "1:1",
+        ),
+        (
+            "(set 1 1)",
+            "(wrong-type-argument symbolp 1)",
+            "Wrong type argument: symbolp, 1",
             "1:1",
         ),
     ];

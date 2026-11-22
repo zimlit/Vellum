@@ -21,6 +21,29 @@
 //!
 //! The tree refers to parts of the form (constants, symbols), which stay
 //! alive because the caller keeps the form rooted while compiling.
+//!
+//! # Dynamic variables
+//!
+//! Every symbol's value cell is a global variable. Binding a symbol (with
+//! `let`, as a parameter, as `condition-case`'s variable) normally makes
+//! a new lexical variable of that name, which the global doesn't see.
+//! But a symbol declared with `defvar` or `defconst` is a dynamic
+//! variable ("special", in Emacs's and Common Lisp's word): binding it
+//! changes the value cell itself for as long as the binding form runs,
+//! so every function called from inside sees the new value, and the old
+//! one is put back afterwards however the form ends.
+//!
+//! The compiler marks the symbol special when it compiles the `defvar`,
+//! before it runs, so code after it in the same top-level form already
+//! binds it dynamically. As in Emacs, there's no way to make a symbol not
+//! special again. (Emacs's `(defvar x)` with no value makes `x` special
+//! only in the file or function it's in; here it's special everywhere.)
+//!
+//! A dynamic binding is two steps in the tree: a hidden lexical variable
+//! takes the new value, as for any binding, then [`Expr::Dynamic`] swaps
+//! it into the value cell for the body. So `let` computes every value
+//! before it binds anything, and `let*` binds each dynamic variable as
+//! soon as its value is known, with no new machinery for either.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -53,6 +76,8 @@ pub(crate) enum Special {
     ConditionCase,
     UnwindProtect,
     Catch,
+    Defvar,
+    Defconst,
 }
 
 /// The special forms, by their symbols.
@@ -74,6 +99,8 @@ pub(crate) fn special_forms(heap: &Heap) -> HashMap<Value, Special> {
         ("condition-case", Special::ConditionCase),
         ("unwind-protect", Special::UnwindProtect),
         ("catch", Special::Catch),
+        ("defvar", Special::Defvar),
+        ("defconst", Special::Defconst),
     ]
     .into_iter()
     .map(|(name, form)| (heap.intern(name), form))
@@ -187,6 +214,16 @@ pub(crate) enum Expr {
     /// evaluate the body. (`let` and `let*` differ only in scope, which
     /// is settled by now.)
     Let(Vec<(VarId, Expr)>, Vec<Expr>),
+    /// Bind each dynamic variable to the value of its hidden lexical
+    /// variable (bound in this function), which then holds the outer
+    /// value until the body ends and it's put back.
+    Dynamic(Vec<(Value, VarId)>, Vec<Expr>),
+    /// `(defvar SYMBOL VALUE)`: set the symbol to the value if it's void
+    /// (the value isn't evaluated otherwise); the symbol.
+    Defvar {
+        symbol: Value,
+        value: Box<Expr>,
+    },
     Call {
         function: Callee,
         args: Vec<Expr>,
@@ -289,8 +326,9 @@ struct Compiler<'a> {
     file: Option<Rc<str>>,
     /// The position of the innermost form being compiled that has one.
     pos: Option<Pos>,
-    /// The lexical variables in scope, innermost last.
-    scope: Vec<(Value, VarId)>,
+    /// The variables in scope, innermost last: lexical ones, and dynamic
+    /// ones (`None`), which hide lexical ones of the same name.
+    scope: Vec<(Value, Option<VarId>)>,
     /// Every variable bound so far.
     vars: Vec<Var>,
     /// The functions being compiled, the top-level form first.
@@ -343,6 +381,7 @@ impl Compiler<'_> {
     /// here.
     fn lexical(&mut self, symbol: Value) -> Option<VarId> {
         let &(_, id) = self.scope.iter().rev().find(|&&(name, _)| name == symbol)?;
+        let id = id?;
         let owner = self.vars[id].owner;
         if owner + 1 < self.functions.len() {
             self.vars[id].captured = true;
@@ -355,7 +394,8 @@ impl Compiler<'_> {
         Some(id)
     }
 
-    /// A new variable named `name`, in scope from now on.
+    /// A new variable to bind `name` to; [`Compiler::enter`] puts it in
+    /// scope.
     fn bind(&mut self, name: Value) -> Result<VarId, Exit> {
         self.check_bindable(name)?;
         let id = self.vars.len();
@@ -365,6 +405,29 @@ impl Compiler<'_> {
             mutated: false,
         });
         Ok(id)
+    }
+
+    /// Put `name`, bound to the variable `id`, in scope. If `name` is
+    /// special, `id` is a hidden variable holding the value, and
+    /// `(name, id)` goes in `dynamic`, for an [`Expr::Dynamic`] around
+    /// the scope's body.
+    fn enter(&mut self, name: Value, id: VarId, dynamic: &mut Vec<(Value, VarId)>) {
+        let sym = self.cx.heap.as_symbol(name).expect("bindable");
+        if sym.is_special() {
+            self.scope.push((name, None));
+            dynamic.push((name, id));
+        } else {
+            self.scope.push((name, Some(id)));
+        }
+    }
+
+    /// `body` with the dynamic variables in `dynamic` bound around it.
+    fn dynamic(dynamic: Vec<(Value, VarId)>, body: Vec<Expr>) -> Vec<Expr> {
+        if dynamic.is_empty() {
+            body
+        } else {
+            vec![Expr::Dynamic(dynamic, body)]
+        }
     }
 
     fn list(&mut self, form: Value) -> Result<Expr, Exit> {
@@ -421,6 +484,8 @@ impl Compiler<'_> {
         let (min, max) = match special {
             Special::Quote | Special::Function => (1, Some(1)),
             Special::If | Special::ConditionCase => (2, None),
+            Special::Defvar => (1, Some(3)),
+            Special::Defconst => (2, Some(3)),
             Special::Let
             | Special::LetStar
             | Special::While
@@ -461,6 +526,33 @@ impl Compiler<'_> {
                 Expr::UnwindProtect(Box::new(self.expr(args[0])?), self.exprs(&args[1..])?)
             }
             Special::Catch => Expr::Catch(Box::new(self.expr(args[0])?), self.exprs(&args[1..])?),
+            Special::Defvar | Special::Defconst => self.defvar(special, args)?,
+        })
+    }
+
+    /// `(defvar SYMBOL [VALUE [DOC]])` and `(defconst SYMBOL VALUE [DOC])`:
+    /// make `SYMBOL` special (now, as it's compiled) and give it the
+    /// value: `defconst` always, `defvar` only if it's void. Both give
+    /// `SYMBOL`. As in Emacs, a `defconst` can still be set; it only
+    /// documents that it shouldn't be. `DOC` is ignored.
+    fn defvar(&mut self, special: Special, args: &[Value]) -> Result<Expr, Exit> {
+        let symbol = args[0];
+        self.check_bindable(symbol)?;
+        self.cx.heap.as_symbol(symbol).unwrap().set_special(true);
+        let Some(&value) = args.get(1) else {
+            return Ok(Expr::Const(symbol));
+        };
+        let value = Box::new(self.expr(value)?);
+        Ok(match special {
+            Special::Defconst => Expr::Progn(vec![
+                Expr::SetGlobal {
+                    symbol,
+                    value,
+                    loc: self.loc(),
+                },
+                Expr::Const(symbol),
+            ]),
+            _ => Expr::Defvar { symbol, value },
         })
     }
 
@@ -470,14 +562,15 @@ impl Compiler<'_> {
     fn condition_case(&mut self, args: &[Value]) -> Result<Expr, Exit> {
         let body = Box::new(self.expr(args[1])?);
         let outer = self.scope.len();
+        let mut dynamic = Vec::new();
         let var = if args[0].is_nil() {
             None
         } else {
             let id = self.bind(args[0])?;
-            self.scope.push((args[0], id));
+            self.enter(args[0], id, &mut dynamic);
             Some(id)
         };
-        let handlers = self.handlers(&args[2..]);
+        let handlers = self.handlers(&args[2..], &dynamic);
         self.scope.truncate(outer);
         let (handlers, success) = handlers?;
         Ok(Expr::ConditionCase {
@@ -488,8 +581,14 @@ impl Compiler<'_> {
         })
     }
 
-    /// `condition-case`'s handlers, and its `:success` body if it has one.
-    fn handlers(&mut self, forms: &[Value]) -> Result<(Vec<Handler>, Option<Vec<Expr>>), Exit> {
+    /// `condition-case`'s handlers, and its `:success` body if it has one,
+    /// each body with `dynamic` (a dynamic `VAR`, if that's what it is)
+    /// bound around it.
+    fn handlers(
+        &mut self,
+        forms: &[Value],
+        dynamic: &[(Value, VarId)],
+    ) -> Result<(Vec<Handler>, Option<Vec<Expr>>), Exit> {
         let mut handlers = Vec::new();
         let mut success = None;
         for &form in forms {
@@ -498,7 +597,7 @@ impl Compiler<'_> {
                 return Err(self.fail_message(&message));
             }
             let parts = self.elements(form)?;
-            let body = self.exprs(&parts[1..])?;
+            let body = Self::dynamic(dynamic.to_vec(), self.exprs(&parts[1..])?);
             if parts[0] == self.cx.syms.success {
                 success = Some(body);
             } else {
@@ -520,42 +619,69 @@ impl Compiler<'_> {
     /// variables bound before it.
     fn let_form(&mut self, args: &[Value], sequential: bool) -> Result<Expr, Exit> {
         let outer = self.scope.len();
-        let mut bindings = Vec::new();
+        let form = self.let_scoped(args, sequential);
+        self.scope.truncate(outer);
+        form
+    }
+
+    /// [`Compiler::let_form`], leaving its variables in scope.
+    ///
+    /// The bindings come in groups: an [`Expr::Let`] binds each group's
+    /// variables, then an [`Expr::Dynamic`] inside it the dynamic ones
+    /// among them, around the next group. `let` has one group, so every
+    /// value is known before any dynamic variable is bound; `let*` starts
+    /// a new group after each dynamic variable, so the values after it
+    /// see it bound.
+    fn let_scoped(&mut self, args: &[Value], sequential: bool) -> Result<Expr, Exit> {
+        let mut groups = vec![(Vec::new(), Vec::new())];
         let mut names = Vec::new();
         for binding in self.elements(args[0])? {
-            let (name, value) = if self.cx.heap.as_cons(binding).is_some() {
-                match self.elements(binding)?[..] {
-                    [name] => (name, Expr::Const(Value::NIL)),
-                    [name, value] => (name, self.expr(value)?),
-                    _ => {
-                        return Err(
-                            self.fail_message("`let' bindings can have only one value-form")
-                        );
-                    }
-                }
-            } else {
-                (binding, Expr::Const(Value::NIL))
-            };
+            let (name, value) = self.let_binding(binding)?;
             let id = self.bind(name)?;
+            if groups
+                .last()
+                .is_some_and(|(_, dynamic)| !dynamic.is_empty())
+            {
+                groups.push((Vec::new(), Vec::new()));
+            }
+            let (bindings, dynamic) = groups.last_mut().unwrap();
+            bindings.push((id, value));
             if sequential {
-                self.scope.push((name, id));
+                self.enter(name, id, dynamic);
             } else {
                 names.push((name, id));
             }
-            bindings.push((id, value));
         }
-        self.scope.extend(names);
-        let body = self.exprs(&args[1..]);
-        self.scope.truncate(outer);
-        Ok(Expr::Let(bindings, body?))
+        let dynamic = &mut groups.last_mut().unwrap().1;
+        for (name, id) in names {
+            self.enter(name, id, dynamic);
+        }
+        let mut body = self.exprs(&args[1..])?;
+        for (bindings, dynamic) in groups.into_iter().rev() {
+            body = vec![Expr::Let(bindings, Self::dynamic(dynamic, body))];
+        }
+        Ok(body.pop().expect("a group"))
+    }
+
+    /// A binding of `let`: its variable and its value.
+    fn let_binding(&mut self, binding: Value) -> Result<(Value, Expr), Exit> {
+        if self.cx.heap.as_cons(binding).is_none() {
+            return Ok((binding, Expr::Const(Value::NIL)));
+        }
+        match self.elements(binding)?[..] {
+            [name] => Ok((name, Expr::Const(Value::NIL))),
+            [name, value] => Ok((name, self.expr(value)?)),
+            _ => Err(self.fail_message("`let' bindings can have only one value-form")),
+        }
     }
 
     /// `(lambda ARGS BODY...)`: a closure.
     fn lambda(&mut self, args: &[Value]) -> Result<Expr, Exit> {
         let outer = self.scope.len();
         self.functions.push(Function::default());
+        let mut dynamic = Vec::new();
         let parts = self
-            .arglist(args[0])
+            .arglist(args[0], &mut dynamic)
             .and_then(|(params, rest, min)| Ok((params, rest, min, self.exprs(&args[1..])?)));
         self.scope.truncate(outer);
         let function = self.functions.pop().unwrap();
@@ -571,7 +697,7 @@ impl Compiler<'_> {
             min_args,
             max_args,
             captures: function.captures,
-            body,
+            body: Self::dynamic(dynamic, body),
             locations: function.locations,
             file: self.file.clone(),
         })))
@@ -579,7 +705,12 @@ impl Compiler<'_> {
 
     /// Bind the parameters in `list`, `(A B &optional C &rest D)`: the
     /// required and optional ones, the rest one, how many are required.
-    fn arglist(&mut self, list: Value) -> Result<(Vec<VarId>, Option<VarId>, u32), Exit> {
+    /// Dynamic ones go in `dynamic`, to be bound around the body.
+    fn arglist(
+        &mut self,
+        list: Value,
+        dynamic: &mut Vec<(Value, VarId)>,
+    ) -> Result<(Vec<VarId>, Option<VarId>, u32), Exit> {
         let (optional, rest) = (self.cx.syms.and_optional, self.cx.syms.and_rest);
         let names = self.elements(list)?;
         let mut params = Vec::new();
@@ -591,7 +722,7 @@ impl Compiler<'_> {
                 // One name, and nothing after it.
                 match (names.next(), names.next()) {
                     (Some(name), None) if name != optional && name != rest => {
-                        rest_param = Some(self.param(name)?);
+                        rest_param = Some(self.param(name, dynamic)?);
                     }
                     _ => return Err(self.malformed_arglist(list)),
                 }
@@ -601,16 +732,16 @@ impl Compiler<'_> {
                 }
                 required = Some(params.len());
             } else {
-                params.push(self.param(name)?);
+                params.push(self.param(name, dynamic)?);
             }
         }
         let min = required.unwrap_or(params.len()) as u32;
         Ok((params, rest_param, min))
     }
 
-    fn param(&mut self, name: Value) -> Result<VarId, Exit> {
+    fn param(&mut self, name: Value, dynamic: &mut Vec<(Value, VarId)>) -> Result<VarId, Exit> {
         let id = self.bind(name)?;
-        self.scope.push((name, id));
+        self.enter(name, id, dynamic);
         Ok(id)
     }
 
@@ -621,7 +752,7 @@ impl Compiler<'_> {
         ))
     }
 
-    /// Whether `name` can be bound as a lexical variable.
+    /// Whether `name` can be bound as a variable.
     fn check_bindable(&self, name: Value) -> Result<(), Exit> {
         let Some(sym) = self.cx.heap.as_symbol(name) else {
             return Err(self.fail(
@@ -631,9 +762,6 @@ impl Compiler<'_> {
         };
         if sym.is_constant() {
             return Err(self.fail(self.cx.syms.setting_constant, &[name]));
-        }
-        if sym.is_special() {
-            return Err(self.fail_message("Dynamic binding isn't supported yet"));
         }
         Ok(())
     }

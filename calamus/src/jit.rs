@@ -57,6 +57,18 @@
 //! place holds the value, or for a [boxed](Var::boxed) variable a cons
 //! whose car is the value.
 //!
+//! # Dynamic binding
+//!
+//! A dynamic binding ([`Expr::Dynamic`]) swaps the new value, from its
+//! hidden variable's slot, with the value in the symbol's value cell, so
+//! the slot keeps the outer value. The body runs with a handler that
+//! swaps it back, which every way out of the body passes through: the
+//! end of the body, and every exit (an error, a `throw`, `quit`). Emacs
+//! needs a separate stack of saved values (the specpdl) for this, since
+//! its `longjmp` skips frames; exits here return through every frame, so
+//! the outer value can stay in the frame, where the collector already
+//! sees it.
+//!
 //! Each `lambda` gets its own code object. The enclosing function's code
 //! embeds the lambda's template (a function object with nothing captured)
 //! as a constant; making a closure copies it and appends the captured
@@ -479,6 +491,8 @@ impl Emitter<'_> {
                 self.body(body);
                 self.pop_slots(bindings.len());
             }
+            Expr::Dynamic(bindings, body) => self.dynamic(bindings, body),
+            Expr::Defvar { symbol, value } => self.defvar(*symbol, value),
             Expr::Call {
                 function,
                 args,
@@ -500,6 +514,60 @@ impl Emitter<'_> {
             Expr::UnwindProtect(body, cleanup) => self.unwind_protect(body, cleanup),
             Expr::Catch(tag, body) => self.catch(tag, body),
         }
+    }
+
+    /// Bind each symbol in `bindings` to the value in its variable's slot
+    /// for the body (see the module docs).
+    fn dynamic(&mut self, bindings: &[(Value, VarId)], body: &[Expr]) {
+        for &(symbol, id) in bindings {
+            self.swap_value(symbol, id);
+        }
+        let unbind = self.ops.new_dynamic_label();
+        let outer = std::mem::replace(&mut self.handler, unbind);
+        self.body(body);
+        self.handler = outer;
+        // `rax` is the body's value or `EXIT`; restoring calls nothing,
+        // so it stays.
+        asm!(self.ops; =>unbind);
+        for &(symbol, id) in bindings.iter().rev() {
+            self.swap_value(symbol, id);
+        }
+        asm!(self.ops
+            ; cmp rax, EXIT
+            ; je =>outer
+        );
+    }
+
+    /// Swap the value in `symbol`'s value cell with the one in variable
+    /// `id`'s slot. Leaves `rax` alone.
+    #[inline]
+    fn swap_value(&mut self, symbol: Value, id: VarId) {
+        let slot = self.slots[id].expect("bound here");
+        self.load(Rq::RCX, symbol);
+        asm!(self.ops
+            ; mov rdx, [r13 + slot]
+            ; mov rsi, [rcx + VALUE_CELL]
+            ; mov [rcx + VALUE_CELL], rdx
+            ; mov [r13 + slot], rsi
+        );
+    }
+
+    /// `(defvar SYMBOL VALUE)`: evaluate and set the value only if the
+    /// symbol is void; the symbol.
+    fn defvar(&mut self, symbol: Value, value: &Expr) {
+        let bound = self.ops.new_dynamic_label();
+        self.load(Rq::RCX, symbol);
+        asm!(self.ops
+            ; cmp QWORD [rcx + VALUE_CELL], UNBOUND
+            ; jne =>bound
+        );
+        self.expr(value);
+        self.load(Rq::RCX, symbol);
+        asm!(self.ops
+            ; mov [rcx + VALUE_CELL], rax
+            ; =>bound
+        );
+        self.load(Rq::RAX, symbol);
     }
 
     /// `condition-case`: the body runs with this as its handler. On an

@@ -124,7 +124,8 @@ impl Symbol {
         self.plist.set(plist);
     }
 
-    /// Bound dynamically by `let` (declared with `defvar`).
+    /// A dynamic variable: `let` binds it in its value cell (declared
+    /// with `defvar` or `defconst`).
     pub fn is_special(&self) -> bool {
         self.flag(SPECIAL)
     }
@@ -133,7 +134,8 @@ impl Symbol {
         self.set_flag(SPECIAL, on);
     }
 
-    /// `nil`, `t`, keywords and `defconst`s: Lisp code can't set them.
+    /// `nil`, `t` and keywords: Lisp code can't set or bind them. (As in
+    /// Emacs, a `defconst` isn't one.)
     pub fn is_constant(&self) -> bool {
         self.flag(CONSTANT)
     }

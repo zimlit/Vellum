@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 
+use crate::object::Symbol;
 use crate::runtime::{Ctx, Exit};
 use crate::value::Value;
 
@@ -42,6 +43,18 @@ pub(crate) fn define(cx: &Ctx) {
     cx.defun("signal", 2, Some(2), |cx, a| Err(cx.signal(a[0], a[1])));
     cx.defun("throw", 2, Some(2), |cx, a| Err(cx.throw(a[0], a[1])));
     cx.defun("fset", 2, Some(2), fset);
+    cx.defun("boundp", 1, Some(1), |cx, a| {
+        Ok(boolean(symbol(cx, a[0])?.value().is_some()))
+    });
+    cx.defun("special-variable-p", 1, Some(1), |cx, a| {
+        Ok(boolean(symbol(cx, a[0])?.is_special()))
+    });
+    cx.defun("symbol-value", 1, Some(1), |cx, a| {
+        symbol(cx, a[0])?
+            .value()
+            .ok_or_else(|| cx.signal_with(cx.syms.void_variable, &[a[0]]))
+    });
+    cx.defun("set", 2, Some(2), set);
     cx.defun("garbage-collect", 0, Some(0), |cx, _| {
         cx.heap.collect();
         Ok(Value::NIL)
@@ -60,6 +73,26 @@ fn fset(cx: &Ctx, a: &[Value]) -> Result<Value, Exit> {
     }
     sym.set_function(definition);
     Ok(definition)
+}
+
+/// `(set SYMBOL VALUE)`: set SYMBOL's value cell, which is its innermost
+/// dynamic binding if it has one. (A lexical variable has no symbol at
+/// run time, so `set` never sees one.)
+fn set(cx: &Ctx, a: &[Value]) -> Result<Value, Exit> {
+    let (symbol, value) = (a[0], a[1]);
+    let sym = self::symbol(cx, symbol)?;
+    if sym.is_constant() {
+        return Err(cx.signal_with(cx.syms.setting_constant, &[symbol]));
+    }
+    sym.set_value(value);
+    Ok(value)
+}
+
+/// `v` as a symbol, or a `wrong-type-argument` error.
+fn symbol(cx: &Ctx, v: Value) -> Result<&Symbol, Exit> {
+    cx.heap
+        .as_symbol(v)
+        .ok_or_else(|| cx.wrong_type(cx.syms.symbolp, v))
 }
 
 fn boolean(b: bool) -> Value {
