@@ -44,6 +44,7 @@ mod compile;
 mod disasm;
 mod heap;
 mod jit;
+mod list;
 mod native_stack;
 mod object;
 mod primitives;

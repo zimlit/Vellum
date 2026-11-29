@@ -6,6 +6,10 @@
 //! current thread's stack (stacks grow down) plus a reserve for the
 //! primitives and runtime code the deepest Lisp calls.
 //!
+//! Primitives that call functions can recurse without entering compiled
+//! code (`apply` applying `apply`), so `Ctx::funcall` compares the stack
+//! [`pointer()`] with the limit too.
+//!
 //! No standard API gives a thread's stack bounds, so each OS has its own
 //! [`bounds`]. Elsewhere there's no limit.
 
@@ -19,6 +23,21 @@ pub(crate) fn limit() -> usize {
         Some((bottom, size)) => bottom + RESERVE.min(size / 4),
         None => 0,
     }
+}
+
+/// The machine stack pointer.
+#[inline(always)]
+pub(crate) fn pointer() -> usize {
+    let sp: usize;
+    // SAFETY: only reads the register.
+    unsafe {
+        std::arch::asm!(
+            "mov {}, rsp",
+            out(reg) sp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    sp
 }
 
 /// The current thread's stack: its lowest address and its size.
@@ -141,11 +160,8 @@ mod tests {
 
     #[test]
     fn limit_is_below_this_frame() {
-        // A local (`&0u8` would be promoted to a static).
-        let local = 0u8;
-        let here = std::hint::black_box(&local) as *const u8 as usize;
-        let limit = limit();
+        let (sp, limit) = (pointer(), limit());
         assert!(limit > 0, "found this thread's stack");
-        assert!(limit < here, "{limit:#x} below {here:#x}");
+        assert!(limit < sp, "{limit:#x} below {sp:#x}");
     }
 }

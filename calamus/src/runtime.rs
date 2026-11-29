@@ -52,6 +52,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::compile::{self, INLINE, Inline, Special};
 use crate::heap::{Heap, Root};
+use crate::list::Cells;
+use crate::native_stack;
 use crate::object::{Function, MANY};
 use crate::print::{prin1, princ};
 use crate::reader::{Pos, Reader};
@@ -140,10 +142,22 @@ symbols! {
     excessive_lisp_nesting = "excessive-lisp-nesting",
     quit = "quit",
     no_catch = "no-catch",
+    args_out_of_range = "args-out-of-range",
+    arith_error = "arith-error",
+    circular_list = "circular-list",
+    user_error = "user-error",
     success = ":success",
+    arrayp = "arrayp",
+    characterp = "characterp",
+    consp = "consp",
+    floatp = "floatp",
+    integerp = "integer-or-marker-p",
     listp = "listp",
-    symbolp = "symbolp",
+    natnump = "wholenump",
     numberp = "number-or-marker-p",
+    sequencep = "sequencep",
+    stringp = "stringp",
+    symbolp = "symbolp",
     lambda = "lambda",
     funcall = "funcall",
     and_optional = "&optional",
@@ -187,6 +201,8 @@ const ERRORS: &[(&[&str], &str)] = &[
     ),
     (&["invalid-read-syntax", "error"], "Invalid read syntax"),
     (&["no-catch", "error"], "No catch for tag"),
+    (&["circular-list", "error"], "List contains a loop"),
+    (&["user-error", "error"], ""),
     (&["quit"], "Quit"),
 ];
 
@@ -332,24 +348,17 @@ impl Ctx {
         if self.heap.as_cons(conditions).is_none() {
             return has(conditions);
         }
-        let mut list = conditions;
-        while let Some(cons) = self.heap.as_cons(list) {
-            if has(cons.car()) {
-                return true;
-            }
-            list = cons.cdr();
-        }
-        false
+        self.items(conditions).any(has)
     }
 
-    fn list_contains(&self, mut list: Value, v: Value) -> bool {
-        while let Some(cons) = self.heap.as_cons(list) {
-            if cons.car() == v {
-                return true;
-            }
-            list = cons.cdr();
-        }
-        false
+    fn list_contains(&self, list: Value, v: Value) -> bool {
+        self.items(list).any(|item| item == v)
+    }
+
+    /// The elements of a list, up to whatever ends it.
+    fn items(&self, list: Value) -> impl Iterator<Item = Value> {
+        let heap = &self.heap;
+        Cells::new(heap, list).map(|cell| heap.as_cons(cell).expect("a cell").car())
     }
 
     /// End the signal under way, handled: its condition,
@@ -447,9 +456,15 @@ impl Ctx {
 
     /// The message Emacs's `error-message-string` gives: the error's
     /// message, then the data, each printed, after `: ` and between `, `.
-    /// For `error` itself, the first datum is the message.
-    fn error_message(&self, symbol: Value, data: Value) -> String {
-        let (message, mut items) = if symbol == self.syms.error {
+    /// For `error` itself, the first datum is the message. A
+    /// `user-error`'s data is for people, so it's printed unquoted.
+    pub(crate) fn error_message(&self, symbol: Value, data: Value) -> String {
+        let print = if symbol == self.syms.user_error {
+            princ
+        } else {
+            prin1
+        };
+        let (message, items) = if symbol == self.syms.error {
             let cons = self.heap.as_cons(data);
             (
                 cons.map_or(Value::NIL, |c| c.car()),
@@ -463,11 +478,10 @@ impl Ctx {
             None => "peculiar error".to_string(),
         };
         let mut sep = if out.is_empty() { "" } else { ": " };
-        while let Some(cons) = self.heap.as_cons(items) {
+        for item in self.items(items) {
             out.push_str(sep);
-            out.push_str(&prin1(&self.heap, cons.car()));
+            out.push_str(&print(&self.heap, item));
             sep = ", ";
-            items = cons.cdr();
         }
         out
     }
@@ -477,17 +491,25 @@ impl Ctx {
         let Some(sym) = self.heap.as_symbol(symbol) else {
             return Value::NIL;
         };
-        let mut plist = sym.plist();
-        while let Some(cons) = self.heap.as_cons(plist) {
-            let Some(rest) = self.heap.as_cons(cons.cdr()) else {
-                break;
-            };
-            if cons.car() == prop {
-                return rest.car();
+        self.plist_get(sym.plist(), prop).unwrap_or(Value::NIL)
+    }
+
+    /// The value of `prop` in the property list `plist`, if it's there.
+    pub(crate) fn plist_get(&self, plist: Value, prop: Value) -> Option<Value> {
+        let cell = self.plist_member(plist, prop)?;
+        Some(self.heap.as_cons(cell)?.car())
+    }
+
+    /// The cell of `plist` holding the value of `prop`: the one after
+    /// the property itself.
+    pub(crate) fn plist_member(&self, plist: Value, prop: Value) -> Option<Value> {
+        let mut cells = Cells::new(&self.heap, plist);
+        while let (Some(name), Some(value)) = (cells.next(), cells.next()) {
+            if self.heap.as_cons(name)?.car() == prop {
+                return Some(value);
             }
-            plist = rest.cdr();
         }
-        Value::NIL
+        None
     }
 
     // ---- Calling ----
@@ -511,8 +533,12 @@ impl Ctx {
 
     /// Call `f` (a function, or a symbol naming one) with `args`.
     pub fn funcall(&self, f: Value, args: &[Value]) -> Result<Value, Exit> {
+        let too_deep = || self.signal(self.syms.excessive_lisp_nesting, Value::NIL);
+        if native_stack::pointer() < self.native_limit {
+            return Err(too_deep());
+        }
         let Some(frame) = self.heap.stack.push_call(f, args) else {
-            return Err(self.signal(self.syms.excessive_lisp_nesting, Value::NIL));
+            return Err(too_deep());
         };
         // SAFETY: the frame holds the function and the arguments.
         let result = unsafe { call(self, frame.args(), args.len()) };
@@ -628,7 +654,7 @@ impl Runtime {
             catches: RefCell::default(),
             interrupt_flag: Arc::as_ptr(&interrupt),
             interrupt,
-            native_limit: crate::native_stack::limit(),
+            native_limit: native_stack::limit(),
         });
         define_errors(&cx);
         crate::primitives::define(&cx);
@@ -732,4 +758,4 @@ impl fmt::Debug for Runtime {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

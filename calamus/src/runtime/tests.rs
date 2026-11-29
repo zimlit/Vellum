@@ -4,7 +4,7 @@
 use super::*;
 
 /// Run `f` on a fresh runtime, then again collecting at every allocation.
-fn each_runtime(f: impl Fn(&Runtime)) {
+pub(crate) fn each_runtime(f: impl Fn(&Runtime)) {
     for stress in [false, true] {
         let rt = Runtime::new();
         rt.heap().set_gc_stress(stress);
@@ -12,11 +12,12 @@ fn each_runtime(f: impl Fn(&Runtime)) {
     }
 }
 
-fn eval(rt: &Runtime, src: &str) -> Result<String, Error> {
+pub(crate) fn eval(rt: &Runtime, src: &str) -> Result<String, Error> {
     rt.eval_str(src, None).map(|v| rt.prin1(v.get()))
 }
 
-fn check(cases: &[(&str, &str)]) {
+/// Each source's value, printed. They run in order on one runtime.
+pub(crate) fn check(cases: &[(&str, &str)]) {
     each_runtime(|rt| {
         for &(src, want) in cases {
             match eval(rt, src) {
