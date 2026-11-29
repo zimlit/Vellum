@@ -137,8 +137,10 @@ Notes:
 8. **Calamus**, our own Lisp (named after the reed pen), as the configuration language. A separate workspace crate (`calamus/`) with no dependency on vellum. Emacs Lisp semantics with lexical binding always on: separate function and variable namespaces, `defvar` makes a variable special, `nil` is the empty list and false, no guaranteed tail calls. Compiled straight to x86-64 by a JIT built on **dynasm-rs** (no interpreter); precise non-moving mark-sweep GC with roots on a runtime-owned Lisp stack; non-local exits by return value, not longjmp; an interrupt flag checked at function entry and loop back-edges, so vellum can stop a runaway config. Configs set variables, not maps: `(setq vellum-font "...")`, checked against the option's type at the assignment; colors in a `vellum-palette` vector. In four parts: objects, GC and reader; the JIT core; the runtime library, dynamic binding, macros and `load`; then vellum's config on calamus (`init.el`), dropping Lua. Lua (mlua) was the first config language: its script thread, settings and notice bar carry over.
 9. **Configuration and extensibility** on calamus: grid resize without reflow (so font changes apply live), live reload by watching the config directory, key bindings in Emacs notation (`keymap-set vellum-map "S-<prior>" ...`) to built-in actions or Lisp functions, and hooks via `add-hook` (bell, title, focus, VT, resize, reload, shell exit).
 10. **HarfRust shaping**, fallback fonts, ligatures, wide chars, procedural box drawing.
-11. Polish: damage tracking, latency-tuned frame pacing, honoring fontconfig hinting/AA, LCD subpixel, color emoji (COLR via skrifa paint). A bigger notice area: today's notice bar is one line, cut to the screen width, which long messages (serde's "expected one of ..." lists grow with every setting) outgrow; make it multi-line and scrollable, like Emacs's minibuffer/echo area.
-12. Embedded Wayland compositor (see above).
+11. **Complex scripts and text sizing.** Scope and design still to be discussed.
+12. Polish: damage tracking, latency-tuned frame pacing, honoring fontconfig hinting/AA, LCD subpixel, color emoji (COLR via skrifa paint). A bigger notice area: today's notice bar is one line, cut to the screen width, which long messages (serde's "expected one of ..." lists grow with every setting) outgrow; make it multi-line and scrollable, like Emacs's minibuffer/echo area.
+13. **Terminal multiplexing.** Scope and design still to be discussed.
+14. Embedded Wayland compositor (see above).
 
 ## References
 
